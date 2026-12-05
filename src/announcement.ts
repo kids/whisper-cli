@@ -1,5 +1,5 @@
 // =============================================================================
-// Group announcement = the chat's agent instructions (docs/orc/002 §4)
+// Group announcement = the chat's agent instructions
 // =============================================================================
 // Read path: every run checks the announcement revision (one cheap API call);
 // blocks are re-fetched and converted only when the revision changed. The text
@@ -146,7 +146,7 @@ export async function fetchAnnouncement(client: Lark.Client, chatId: string): Pr
  * API failure). Never throws: a broken announcement must not block the bot.
  */
 export async function getChatInstructions(client: Lark.Client, chatId: string): Promise<string | undefined> {
-  if (!chatId.startsWith("oc_")) return undefined; // not a group/p2p chat id (e.g. orc session keys)
+  if (!chatId.startsWith("oc_")) return undefined; // not a group/p2p chat id
   if ((failUntil.get(chatId) ?? 0) > Date.now()) return undefined;
   try {
     const rev = await getRevision(client, chatId);

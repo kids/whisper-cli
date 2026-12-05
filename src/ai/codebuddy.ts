@@ -276,12 +276,11 @@ export function runCodebuddy(opts: RunCodebuddyOptions): Promise<AiResult> {
   // `--autocompact` was removed from the CLI (it now errors with "unknown option"),
   // so pressing it through would break every run. Keeping the config key but
   // ignoring it would silently promise compression that never happens, so warn
-  // once instead: context control now lives in session rotation (ORC_SESSION_TURNS).
+  // once instead.
   const compactRaw = (config.autocompact || process.env.CODEBUDDY_AUTOCOMPACT || "").trim().toLowerCase();
   if (compactRaw) {
     console.warn(
-      `[codebuddy] AUTOCOMPACT="${compactRaw}" is ignored: this CLI no longer supports --autocompact. ` +
-      `Use ORC_SESSION_TURNS to cap how many rounds a resumed session runs.`,
+      `[codebuddy] AUTOCOMPACT="${compactRaw}" is ignored: this CLI no longer supports --autocompact.`,
     );
   }
 

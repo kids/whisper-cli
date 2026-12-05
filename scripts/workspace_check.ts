@@ -10,7 +10,6 @@ const tmp = mkdtempSync(join(tmpdir(), "ws-check-"));
 Object.assign(process.env, {
   CHAT_WORKSPACE_FILE: join(tmp, "chat-workspace.json"), CHAT_MEMORY_DIR: join(tmp, "mem"),
   WATCHES_PATH: join(tmp, "watches.json"), RECENT_TURNS_PATH: join(tmp, "recent.json"),
-  ORC_HOME: join(tmp, "orc"), ORC_CHATS_PATH: join(tmp, "orc-chats.json"),
 });
 
 const repo = join(tmp, "repo-a");
@@ -118,13 +117,13 @@ await runner.processMessage(ev("把群的工作目录切到 " + repo));
 check("words switch → reply", last().includes("已切到 `repo-a`") && last().includes("是 git 仓库"), last());
 check("words switch: no model turn", calls.length === 0);
 check("stale workdir memory removed, others kept", mem.listMemory(CHAT).map((i) => i.text).join("|") === "结论先给中文摘要" && last().includes("[1]"), last());
-check("orc sees the new workspace", runner.orcHost().workspaceFor(CHAT) === repo);
+check("runner sees the new workspace", runner.workspaceOf(CHAT).workspace === repo);
 
 await runner.processMessage(ev("看看 README"));
 check("next turn runs in the new workspace", calls.at(-1)?.workspace === repo, calls.at(-1));
 
 await runner.processMessage(ev("/工作区 /no/such"));
-check("bad path → error, unchanged", last().includes("不存在") && runner.orcHost().workspaceFor(CHAT) === repo, last());
+check("bad path → error, unchanged", last().includes("不存在") && runner.workspaceOf(CHAT).workspace === repo, last());
 
 await runner.processMessage(ev("工作区切到 nosuch"));
 check("explicit words, bad target → error, no model turn", last().includes("没有叫「nosuch」") && last().includes("工作区没有变") && calls.length === 1, last());
@@ -145,7 +144,7 @@ const runner2: any = new AgentRunner(cfg, DEFAULT, {}, tmp);
 check("restart restores workspace", runner2.workspaceOf(CHAT).workspace === repo && runner2.workspaceOf(CHAT).label === "repo-a");
 
 await runner.processMessage(ev("/工作区 默认"));
-check("/工作区 默认 resets", last().includes(DEFAULT) && runner.orcHost().workspaceFor(CHAT) === DEFAULT, last());
+check("/工作区 默认 resets", last().includes(DEFAULT) && runner.workspaceOf(CHAT).workspace === DEFAULT, last());
 
 // prompt hint (real dispatchAi path builds instructions; check the formatter directly)
 const hint = WS.formatWorkspaceHint({ workspace: repo, label: "repo-a" });

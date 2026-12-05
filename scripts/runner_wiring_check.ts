@@ -8,7 +8,6 @@ import { join, resolve } from "node:path";
 const tmp = mkdtempSync(join(tmpdir(), "runner-wiring-"));
 Object.assign(process.env, {
   WATCHES_PATH: join(tmp, "watches.json"), CHAT_MEMORY_DIR: join(tmp, "mem"), RECENT_TURNS_PATH: join(tmp, "recent.json"),
-  ORC_HOME: join(tmp, "orc"), ORC_CHATS_PATH: join(tmp, "orc-chats.json"),
 });
 const { loadAllAgents } = await import("../src/config");
 const { AgentRunner } = await import("../src/agent-runner");
@@ -115,7 +114,7 @@ check("a question goes to the agent", prompts.length > turns && W.getWatch(4)!.s
 // 6. startup block present (the piece that went missing in 90ed027)
 const src = readFileSync(resolve(import.meta.dirname, "../src/agent-runner.ts"), "utf8");
 const start = src.slice(src.indexOf("async start()"), src.indexOf("private handleMessage"));
-check("start(): registerBot + watch host + orc resume", ["registerBot(", "registerWatchHost(", "startWatches()", "hasOrcState()"].every((k) => start.includes(k)));
+check("start(): watch host", ["registerWatchHost(", "startWatches()"].every((k) => start.includes(k)));
 
 console.log(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

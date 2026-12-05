@@ -2,7 +2,7 @@
 // Platform-neutral chat client contract (Feishu / WeCom / Telegram)
 // =============================================================================
 // Chat ids are namespaced so every module can tell a real chat from an internal
-// session key ("<chatId>#role:x", "orc-loop:3", …):
+// session key (plain chat id, or prefixed variants):
 //   feishu  oc_xxx            (native)
 //   wecom   wc_<chatid|userid>
 //   tg      tg_<numeric chat id>

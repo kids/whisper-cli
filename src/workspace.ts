@@ -1,5 +1,5 @@
 // =============================================================================
-// Per-chat workspace — which directory a group's agent (and its orc team) works in
+// Per-chat workspace — which directory a group's agent works in
 // =============================================================================
 // Resolution order for a chat: explicit setting (this file's store) → registered
 // task (.tasks.json) → WORKDIR. Set by `/工作区 <路径或项目名>`, by natural

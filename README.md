@@ -18,8 +18,6 @@ Key Features:
 
 📎 Attachments both ways: images/files posted in the chat are downloaded into the workspace; say "plot it and post it here" or "send me the report as html" and the agent sends images, html, md, pdf … back (only from the workspace / tmp; `.env` and key files are never sent).
 
-🧭 Multi-agent teams (orc): say "hand this to the team, until all tests pass" and a team takes over — preset pipelines (dev, fix, research, review-only) or a supervisor loop, with code enforcing the finish gate, irreversible-action approval and budgets; steer it in plain words at any time (add requirements, answer its questions, switch models). Ordinary chat stays with the single agent; routing is automatic.
-
 Merged from feishu-cursor:
 
 📋 Admin mode: DM = `/新任务` `/列表` `/归档`; each work group = its own AI session
@@ -122,7 +120,7 @@ AGENT_10_DEEPSEEK_API_KEY=sk-xxx
 
 > Each bot group needs its **own bot credentials** (different Feishu `APP_ID` / WeCom bot id / Telegram token); long-connection events cannot be shared. `AI_CLI` aliases: `codex-cli`, `claude-code` / `claude-code-cli`, `gemini-cli`, `deepseek` / `deepseek-harness` / `dsh-cli`. All optional keys (allowlist, workdir, Pi provider …) are listed in `.env.example`.
 
-> **dsh notes:** runs `dsh --profile headless --json` with the prompt on stdin, NDJSON events on stdout and `--session-id` for continuation; usable for plain chats and orc roles (read-only roles get `--permission-mode read-only`, the rest `danger-full-access` + `--approval-policy never` (a worktree's git metadata lives in the main repo, which workspace-write would refuse)). Two limits come from dsh itself: headless has no `--model` flag (the model lives in the dsh profile's `agent-default-model` (`~/.dsh/profiles/<profile>/cordis.patch.yml`), so `/model` is a no-op for dsh groups), and `--session-id` is only valid in the same cwd (a workspace switch starts a fresh session on the next turn).
+> **dsh notes:** runs `dsh --profile headless --json` with the prompt on stdin, NDJSON events on stdout and `--session-id` for continuation. Two limits come from dsh itself: headless has no `--model` flag (the model lives in the dsh profile's `agent-default-model` (`~/.dsh/profiles/<profile>/cordis.patch.yml`), so `/model` is a no-op for dsh groups), and `--session-id` is only valid in the same cwd (a workspace switch starts a fresh session on the next turn).
 
 > **Codex Auth:** Codex uses OAuth persistent login (`codex login`) — this is **not** the same as an OpenAI API Key (`sk-xxx`):
 >
@@ -188,36 +186,22 @@ Just talk in the group (in WeCom groups, @ the bot) — all configured agent gro
 | "run this training in the background, ping me when done or failed" | a watch is registered; zero tokens while waiting |
 | 「停掉监控」「别盯了」「训练那个监控关了」 ("stop the watch") | the watch stops (the process keeps running); asks which one if several |
 | "remember: the GPU box only has 2 cards" | stored in this group's memory, included every turn |
-| "from now on, start every reply with a one-line conclusion" | proposed as a group-announcement rule; applied after you say "confirm" |
-| "hand this to the team, until all tests pass", "have two models cross-review it" | a multi-agent team takes it; a task card appears |
-| "how's #12 going", "use redis for the rate limiter", "don't push yet", "switch the worker to claude", "stop posting every round" | the lead agent adjusts the running task |
-| "back to single-agent mode", "always use the team from now on" | changes how this group routes messages |
-
-**Who handles a message:** by default code-only rules decide per message (no extra model call, no latency):
-- asks for a team / iterating until a target is met / cross-model review / a mode switch → lead agent;
-- mentions a running task (id, words from its title), asks for progress, stops, retries, switches models → lead agent;
-- a short reply while a task waits for your answer or the lead waits for your confirmation → lead agent;
-- replies in a task card's thread → lead agent;
-- everything else, and messages with attachments → single agent.
-
-Wrong guesses recover on their own: the lead hands plain questions back to the single agent, and the single agent hands work to a team when it needs one (e.g. iterating until tests pass). The keyword rules are Chinese-first (see `src/orc/route.ts`).
 
 **Fallback commands** (rarely needed):
 
 | Command | Description |
 |---------|-------------|
-| `/stop` `/cancel` | Stop the current run immediately (bypasses the queue; includes this group's team tasks) |
+| `/stop` `/cancel` | Stop the current run immediately (bypasses the queue) |
 | `/reset` | Reset session + clear cumulative tokens |
 | `/model [id]` | List / switch models (`/model default` to reset) |
 | `/new [name]` | Create a new Feishu group = fresh session (Feishu only, non-admin mode) |
 | `/review [focus]` | Critique the previous bot reply |
 | `/status` `/sys` | Agent status (CLI, model, workspace) + host resources |
 | `/workspace [path\|project\|default]` | Show / switch this chat's workspace (also 「把工作目录切到 …」); persisted, starts a fresh session |
+| `/watch` `/记忆` | List watches / group memory |
 | `/help` | Help |
 
-Other commands (`/mode`, `/task`, `/tasks`, `/orc`, `/watch`, `/记忆` …) still work; full list in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-Team tasks need the workspace to be a git repo: every task runs in place on the current branch (no worktree, no per-task branch), and the tree must be clean before launch; one task per repo at a time. Irreversible actions (push, deploy …) only run after your explicit approval.
+Full details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 **Admin mode (`ADMIN_MODE=true`, on by default for Cursor):**
 
@@ -239,14 +223,13 @@ In work groups just send natural language; `project:instruction` routing via `pr
 - 🗂 **Multi-workspace** — `projects.json` routing + optional system prompt file
 - 📎 **Attachments** — user images/files are downloaded; images/files the agent produces are posted back
 
-**Platform differences:** chat, group memory, watches, attachments and teams work on all three; these depend on the platform:
+**Platform differences:** chat, group memory, watches and attachments work on all three; these depend on the platform:
 
 | | Feishu | WeCom (AI bot) | Telegram |
 |---|---|---|---|
 | Messages seen in groups | all | only @bot | all with privacy mode off, else @bot / replies / commands |
 | Live-updating reply | ✅ card | ✅ stream reply, closed after ~5 min, result posted separately | ✅ message edits (~every 3 s) |
-| Watch / team cards refresh in place | ✅ | ❌ posted once, final notice posted | ✅ |
-| Team task threads | ✅ | ❌ posted in the chat | ✅ replies to the card |
+| Watch cards refresh in place | ✅ | ❌ posted once, final notice posted | ✅ |
 | Group announcement as rules | ✅ | ❌ (use "remember …") | ❌ (use "remember …") |
 | Group creation (`/new`, admin `/新任务`) | ✅ | ❌ | ❌ |
 | Receive images / files | ✅ | ✅ (URLs expire in 5 min; downloaded on receipt) | ✅ (≤ 20 MB) |
@@ -266,7 +249,7 @@ python scripts/send.py "hello"
 
 ```bash
 npx tsc --noEmit                     # type check
-npx tsx scripts/orc_check.ts         # offline checks; also orc_loop_check / watch_check / memory_check / outgoing_check …
+npx tsx scripts/watch_check.ts       # offline checks; also memory_check / outgoing_check / workspace_check / marker_check …
 ```
 
-`orc_lead_check` and the `*live*` / `*agent*` scripts in `scripts/` call real models or real Feishu (temporary groups, dissolved afterwards); see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.
+`*live*` / `*agent*` scripts in `scripts/` call real models or real Feishu (temporary groups, dissolved afterwards); see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

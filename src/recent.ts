@@ -1,9 +1,8 @@
 // =============================================================================
 // Recent turns per chat — a short, clipped transcript shared across modes
 // =============================================================================
-// The orc lead agent runs stateless (fresh session per message) and reads this
-// instead, so "把刚才这个交给团队做" works right after single-agent turns
-// (docs/orc/002 §2.4). Kept small on purpose: it is context, not memory.
+// Short shared transcript for optional context. Kept small on purpose: it is
+// context, not memory.
 // =============================================================================
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -55,6 +54,6 @@ export function recentTurns(chatId: string, n = MAX_TURNS): Turn[] {
 export function formatRecent(chatId: string, n = 6): string | undefined {
   const ts = recentTurns(chatId, n);
   if (!ts.length) return undefined;
-  const label = { user: "用户", agent: "单 agent", lead: "主 agent" };
+  const label = { user: "用户", agent: "agent", lead: "agent" };
   return ts.map((t) => `[${label[t.who]}] ${t.text}`).join("\n");
 }

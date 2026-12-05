@@ -168,10 +168,10 @@ export interface RunDshOptions {
   profile?: string;
   /** Extra workspace roots (`--add-dir`); readable beyond the primary workspace */
   addDirs?: string[];
-  /** `read-only` permission preset (orc readonly roles) */
+  /** `read-only` permission preset */
   readOnly?: boolean;
   onStreamUpdate?: (text: string) => void;
-  /** Raw NDJSON events, for orc progress */
+  /** Raw NDJSON events, for progress reporting */
   onEvent?: (ev: any) => void;
   /** Override DSH_MAX_MS / DSH_STALE_MS for this run (0 = off) */
   hardTimeoutMs?: number;

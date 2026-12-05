@@ -9,7 +9,7 @@
 //     that triggered the turn. We open it for the "generating…" card and close it with
 //     the final text; it is closed automatically after WECOM_STREAM_MAX_MS (default 5 min)
 //     and the result is then posted as a new message
-//   - other "cards" (watch / orc progress) are posted once and not refreshed
+//   - other "cards" (watch) are posted once and not refreshed
 //   - no threads (replyInThread → false), no group creation, no group announcement
 //   - incoming media URLs expire after 5 minutes, so attachments are downloaded on receipt
 //   - in groups the bot only sees messages that @ it

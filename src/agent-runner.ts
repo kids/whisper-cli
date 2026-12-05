@@ -72,31 +72,33 @@ import {
   RESET_ARGS, formatWorkspaceHint, getSavedWorkspace, parseSwitchWorkspaceIntent, resolveWorkspaceTarget, saveWorkspace,
   savedWorkspaces, workspaceCommandArg, type ChatWorkspace,
 } from "./workspace";
-import { repoRoot } from "./orc/gitops";
-import { handleOrcCommand, runLeadTurn, submitTaskOp, type OrcChatHost } from "./orc/commands";
-import { activeTaskSummary, getOrc, getProfile, hasOrcState, registerBot, routeContext, stopChatTasks, taskForCard } from "./orc/chat";
-import { extractTaskOps, formatTaskHint, routeMessage, timeoutHandoffOp } from "./orc/route";
-import { flushRecent, formatRecent, recordTurn } from "./recent";
+import { repoRoot } from "./git";
+import { flushRecent, recordTurn } from "./recent";
 import { extractSendOps, formatSendHint, resolveOutgoing, sendRoots } from "./outgoing";
 import {
   addWatch, buildReportPrompt, buildWakePrompt, cancelWatch, describeSpec, extractWatchOps, formatWatchContext, getWatch,
-  isWatchNoteUpdate, listWatches, loopTaskOf, parseStopWatchIntent, parseWatchNote, parseWatchSpec, planStopWatches,
+  isWatchNoteUpdate, listWatches, parseStopWatchIntent, parseWatchNote, parseWatchSpec, planStopWatches,
   registerWatchHost, renderWatchCard, setWatchNote, startWatches, tickWatches, updateWatch, watchCommandKind,
   type CheckResult, type Watch,
 } from "./watch";
-import { loadAllAgents } from "./config";
-
-/** orc lead agent model per bot CLI when ORC_LEAD_MODEL is unset (others: the CLI's own default) */
-const LEAD_DEFAULT_MODEL: Partial<Record<AgentConfig["aiCli"], string>> = { codebuddy: "deepseek-v4.1-flash-ioa", cursor: "auto" };
-
-/** Tools denied to read-only runs (orc lead agent); Bash too, since it can write */
-const READ_ONLY_DENY = ["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"];
 import {
   buildReviewPrompt,
   parseReviewCommand,
   wrapWithProjectPrompt,
   wrapWithWorkspaceHint,
 } from "./prompt";
+
+/** Strip leftover [[task]] / [[团队]] lines (orc removed; agents may still emit them). */
+function stripTaskProtocol(text: string): string {
+  let fence = false;
+  const keep: string[] = [];
+  for (const line of (text || "").split("\n")) {
+    if (/^\s*(```|~~~)/.test(line)) fence = !fence;
+    if (!fence && /^[ \t>*-]*`?\[\[(task|团队|任务)\]\]\b/i.test(line)) continue;
+    keep.push(line);
+  }
+  return keep.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
 import { collectSysStatus } from "./sys-status";
 import {
   addTask,
@@ -122,7 +124,7 @@ function stripProtocolForDisplay(text: string): string {
   let t = text || "";
   t = extractMemoryOps(t).text;
   t = extractWatchOps(t).text;
-  t = extractTaskOps(t).text;
+  t = stripTaskProtocol(t);
   t = extractSendOps(t).text;
   return t.replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -386,9 +388,6 @@ export class AgentRunner {
     console.log(`[${this.label}] ${PLATFORM_LABEL[platform]} started (adminMode=${!!this.config.adminMode})`);
     await this.recoverInflight(im);
     {
-      // orc: let cards/notifications reach chats after a restart, and resume left-over tasks
-      // without waiting for someone to touch orc first
-      registerBot(this.config.name, im);
       // long-running work: probe on a timer, update cards, wake the agent when something happens
       registerWatchHost(this.config.name, {
         card: async (w) => { if (w.cardId) await this.im?.updateCardMessage(w.cardId, renderWatchCard(w)); },
@@ -396,10 +395,6 @@ export class AgentRunner {
         report: (w, r) => this.onWatchReport(w, r),
       });
       startWatches();
-      if (hasOrcState()) {
-        const h = this.orcHost();
-        try { getOrc(h.agents, h.bins); } catch (e) { console.warn(`[orc] resume failed: ${(e as Error).message}`); }
-      }
 
       if (this.config.adminMode) {
         const adminChat = this.config.adminChatId || getStore().adminChatId;
@@ -495,21 +490,6 @@ export class AgentRunner {
 
     // 「停掉监控」「别盯了」: short, unambiguous → handled by code, no model turn
     if (ev.attachments.length === 0 && await this.stopWatchesByWords(ev)) return;
-
-    // single agent or the orc lead agent? code-only routing per message (src/orc/route.ts);
-    // a wrong guess is recoverable: the lead can hand back (`chat`), the single agent can escalate (`[[task]]`)
-    const profile = getProfile(ev.chatId);
-    const route = routeMessage(ev.text || "", {
-      mode: profile.mode,
-      inThread: !!(ev.rootId && taskForCard(ev.rootId)),
-      hasAttachments: ev.attachments.length > 0,
-      ...routeContext(ev.chatId),
-    });
-    if (route.to === "lead") {
-      console.log(`[${this.label}] route ${ev.chatId.slice(0, 10)} → lead (${route.why})`);
-      await runLeadTurn(this.orcHost(), ev, route.why);
-      return;
-    }
 
     await this.runAiAndReply(ev);
   }
@@ -698,13 +678,6 @@ export class AgentRunner {
 
   private handleStop(ev: ChatEvent): void {
     const stopped = this.stopRunByKey(ev.chatId);
-
-    const orcStopped = getProfile(ev.chatId).mode === "orc" ? stopChatTasks(ev.chatId) : [];
-    if (orcStopped.length) {
-      this.im?.sendToChat(ev.chatId, `⏹️ 已终止 orc 任务 ${orcStopped.map((i) => "#" + i).join(" ")}`);
-      if (!stopped) return;
-    }
-
     if (stopped) {
       this.im?.sendToChat(ev.chatId, "⏹️ 正在停止…");
     } else {
@@ -755,9 +728,6 @@ export class AgentRunner {
       return true;
     }
 
-    // /mode /orc /task /tasks — orc scheduling layer
-    if (await handleOrcCommand(this.orcHost(), ev)) return true;
-
     // /review — critique previous reply (feishu-cursor)
     const reviewCmd = parseReviewCommand(text);
     if (reviewCmd) {
@@ -792,20 +762,16 @@ export class AgentRunner {
         "• 「画一下 loss 曲线发群里」「把报告整理成 html 发我」",
         "• 「后台跑这个训练，跑完或出错叫我」「停掉监控」「别盯了」",
         "• 「记住：GPU 机器只有 2 张卡」",
-        "• 「这个交给团队做，测试全过为止」「让两个模型交叉评审一下」",
-        "• 「#12 到哪了」「先别推」「执行者换成 claude」「别每轮都刷屏」",
-        "普通对话由单 agent 处理；要团队做的事、说到进行中的任务时自动交给主 agent。",
         "",
         "**兜底命令：**",
-        "• `/stop`（`/cancel` `/停止`）— 立即终止当前运行（含本群团队任务）",
+        "• `/stop`（`/cancel` `/停止`）— 立即终止当前运行",
         "• `/reset` — 重置会话 + 清零累计 token",
         "• `/model [id]` — 查看/切换模型（`/model default` 恢复默认）",
         ...(this.config.platform === "feishu" ? ["• `/new [name]` — 创建新飞书群 = 全新独立会话"] : []),
         "• `/review [焦点]` — 审视上一轮回复",
         "• `/status` — 当前状态 + 机器资源",
         "• `/工作区 [路径|项目名|默认]` — 查看/切换本群工作区（也可以说「把工作目录切到 …」）",
-        "• `/mode [auto|single|orc]` — 消息怎么分派（默认 auto，一般不用改）",
-        "• `/tasks` `/watch` `/记忆` — 查看团队任务 / 监控 / 本群记忆",
+        "• `/watch` `/记忆` — 查看监控 / 本群记忆",
         ...extra,
       ].join("\n"));
       return true;
@@ -871,8 +837,8 @@ export class AgentRunner {
   private describeWorkspace(ws: ChatWorkspace): string {
     const repo = repoRoot(ws.workspace);
     return repo
-      ? `是 git 仓库${repo !== ws.workspace ? `（仓库根 ${repo}）` : ""}，团队任务可以用`
-      : "不是 git 仓库：普通对话可以用；团队任务需要 git 仓库，用不了";
+      ? `是 git 仓库${repo !== ws.workspace ? `（仓库根 ${repo}）` : ""}`
+      : "不是 git 仓库";
   }
 
   private switchReply(ws: ChatWorkspace, r: { changed: boolean; forgot: number[] }): string {
@@ -942,9 +908,6 @@ export class AgentRunner {
     if (c.kind === "usage") return "用法：`/watch` 列出；`/watch stop <编号…>` 停止（也可以直接说「停掉监控 #编号」）；`/watch check <编号>` 立即检查一次";
     if (c.kind === "stop") {
       return c.ids.map((id) => {
-        const w = mine(id);
-        const t = w && w.status === "active" ? loopTaskOf(w) : undefined;
-        if (t) return `监控 #${id} 是团队任务 #${t} 在等的结果，单停它任务会卡住；要停就说「#${t} 停一下」`;
         if (!this.cancelAndRefresh(id, chatId)) return `监控 #${id} 不存在或已结束`;
         return `🛑 已停止监控 #${id}（被监控的进程不受影响）`;
       }).join("\n");
@@ -988,10 +951,6 @@ export class AgentRunner {
     }
     if (plan.stop.length) lines.push("被监控的进程还在跑；要停进程请直接说。");
     for (const id of plan.missing) lines.push(`监控 #${id} 不存在或已经结束了。`);
-    for (const w of plan.loopOwned) {
-      const t = loopTaskOf(w);
-      lines.push(`监控 #${w.id}「${w.spec.title}」是团队任务 #${t} 在等的结果，单停它任务会卡住；要停就说「#${t} 停一下」。`);
-    }
     if (plan.ambiguous.length) {
       lines.push(
         `本群有 ${plan.ambiguous.length} 个监控，要停哪个？`,
@@ -999,25 +958,17 @@ export class AgentRunner {
         "说「停掉监控 #编号」，或者「监控全停了」。",
       );
     }
-    console.log(`[${this.label}] watch stop by words: stop=${plan.stop.map((w) => w.id)} ambiguous=${plan.ambiguous.length} loop=${plan.loopOwned.length}`);
+    console.log(`[${this.label}] watch stop by words: stop=${plan.stop.map((w) => w.id)} ambiguous=${plan.ambiguous.length}`);
     await say(lines.join("\n"));
     return true;
   }
 
   /**
    * A watch hit its condition. Do NOT paste probe dumps into the chat — that was the
-   * unreadable "监控更新". Evidence stays internal for the agent/orc; humans only see
-   * what the agent later writes (note / report / orc card).
+   * unreadable "监控更新". Evidence stays internal for the agent; humans only see
+   * what the agent later writes (note / report).
    */
   private async onWatchFire(w: Watch, r: CheckResult): Promise<void> {
-    const loopTask = w.sessionKey.match(/^orc-loop:(\d+)$/)?.[1];
-    // a supervisor-loop task parked on this watch: hand the result to its ledger, not to a chat agent
-    if (loopTask) {
-      const h = this.orcHost();
-      try { getOrc(h.agents, h.bins).loop.onWatchFired(Number(loopTask), w, r); }
-      catch (e) { console.warn(`[orc] watch #${w.id} → task #${loopTask} failed: ${(e as Error).message}`); }
-      return;
-    }
     if (!w.spec.onWake) {
       // notify-only: one short line, no log/metrics dump
       await this.im?.sendMarkdown(w.chatId, `监控 #${w.id} ${w.spec.title}：${w.fired?.reason ?? r.fire?.reason ?? "已触发"}`).catch(() => {});
@@ -1033,16 +984,6 @@ export class AgentRunner {
 
   /** Soft wake: agent refreshes the card note; watch stays active */
   private async onWatchReport(w: Watch, r: CheckResult): Promise<void> {
-    if (w.sessionKey.startsWith("orc-loop:")) {
-      // loop 靠 heartbeat 巡检；这里至少把探测摘要刷到卡片，避免 note 空时群里只剩 "train.log"
-      if (!w.note?.trim() && r.summary) {
-        const updated = setWatchNote(w.id, `（探测）${r.summary}`.slice(0, 500));
-        if (updated?.cardId) void this.im?.updateCardMessage(updated.cardId, renderWatchCard(updated)).catch(() => {});
-      } else if (w.cardId) {
-        void this.im?.updateCardMessage(w.cardId, renderWatchCard(getWatch(w.id) ?? w)).catch(() => {});
-      }
-      return;
-    }
     const ev: ChatEvent = {
       messageId: `watch-report-${w.id}-${Date.now()}`, chatId: w.chatId, chatType: "group", messageType: "text",
       text: buildReportPrompt(w, r), senderOpenId: "", content: "", attachments: [],
@@ -1227,8 +1168,6 @@ export class AgentRunner {
 
       // Wrap with project system prompt (unless review)
       if (!isReview) {
-        const bg = activeTaskSummary(chatId, workspace);
-        if (bg) promptText = `${bg}\n\n---\n\n${promptText}`;
         const project = getProjects().projects[label];
         promptText = wrapWithProjectPrompt(workspace, project?.systemPromptFile, promptText);
         promptText = wrapWithWorkspaceHint(workspace, promptText);
@@ -1316,32 +1255,15 @@ export class AgentRunner {
           }
         }
         for (const id of wops.remove) {
-          const t = getWatch(id)?.status === "active" ? loopTaskOf(getWatch(id)!) : undefined;
-          watchNotes.push(t ? `监控 #${id} 属于团队任务 #${t}，没有停` : this.cancelAndRefresh(id, chatId) ? `🛑 已停止监控 #${id}` : `监控 #${id} 不存在或已结束`);
+          watchNotes.push(this.cancelAndRefresh(id, chatId) ? `🛑 已停止监控 #${id}` : `监控 #${id} 不存在或已结束`);
         }
       }
     }
 
-    // `[[task]] {...}` lines → hand the work to an orc team (src/orc/route.ts)
-    const taskNotes: string[] = [];
+    // Drop leftover [[task]] lines (orc removed; do not surface them in chat)
     if (!isReview) {
-      const tops = extractTaskOps(result.text || "");
-      if (tops.ops.length) {
-        result = { ...result, text: tops.text };
-        for (const op of tops.ops) taskNotes.push(await submitTaskOp(this.orcHost(), chatId, op, ev.text));
-      }
-    }
-
-    // Killed by the hard cap mid-work: one turn was not enough → hand the rest to a team instead of dropping it
-    if (
-      !isReview && !isWakeLike && result.timedOut === "hard" && !taskNotes.length
-      && process.env.WHISPER_TIMEOUT_HANDOFF !== "0" && isChatKey(chatId)
-      && getProfile(chatId).mode !== "single" && repoRoot(workspace)
-    ) {
-      const op = timeoutHandoffOp(ev.text || "", result.text || "", titleFromPrompt(ev.text || ""), formatRecent(chatId, 4));
-      const note = await submitTaskOp(this.orcHost(), chatId, op, ev.text || "");
-      console.log(`[${this.label}] hard timeout → team handoff chat=${chatId.slice(0, 10)}: ${note.split("\n")[0]}`);
-      taskNotes.push(note.startsWith("🧭") ? `⏱️ 这件事一轮做不完，已自动转交团队接着做。\n${note}` : note);
+      const stripped = stripTaskProtocol(result.text || "");
+      if (stripped !== (result.text || "").trim()) result = { ...result, text: stripped };
     }
 
     // `[[image]]` / `[[file]]` lines (+ bare image paths) → attachments sent by code (src/outgoing.ts)
@@ -1374,7 +1296,6 @@ export class AgentRunner {
     const mainText = (result.text || "").trim();
     const extras = [
       ...watchNotes,
-      ...taskNotes,
       ...outgoing.notes,
     ];
     // Protocol-only turns (soft report [[watch]] note refresh): update the watch card, post nothing.
@@ -1432,45 +1353,6 @@ export class AgentRunner {
   }
 
   // -----------------------------------------------------------------------
-  // orc host (chat side of the scheduler; see src/orc/commands.ts)
-  // -----------------------------------------------------------------------
-
-  private _orcHost?: OrcChatHost;
-  private orcHost(): OrcChatHost {
-    if (this._orcHost) return this._orcHost;
-    let agents: AgentConfig[] = [this.config];
-    try { agents = [this.config, ...loadAllAgents().filter((a) => a.name !== this.config.name)]; } catch { /* keep own config */ }
-    this._orcHost = {
-      im: this.im!,
-      agents,
-      bins: {
-        codebuddyBin: this.bins.codebuddyBin,
-        codexBin: this.bins.codexBin,
-        claudeBin: this.bins.claudeBin,
-        cursorAgentBin: this.bins.cursorAgentBin,
-        dshBin: this.bins.dshBin,
-      },
-      workspaceFor: (chatId) => this.workspaceOf(chatId).workspace,
-      // Lead agent (002 §2.3): stateless (fresh session; recent turns come in the prompt),
-      // read-only, short timeouts, optional cheaper model via ORC_LEAD_MODEL.
-      runLead: async (prompt, sessionKey) => {
-        const ws = this.workspaceOf(chatOf(sessionKey));
-        this.clearAiKey(sessionKey);
-        const res = await this.dispatchAi(prompt, sessionKey, ws.workspace, ws.label, undefined, "ro", {
-          readOnly: true,
-          hardTimeoutMs: Number(process.env.ORC_LEAD_HARD_MS || 4 * 60_000),
-          staleTimeoutMs: Number(process.env.ORC_LEAD_STALE_MS || 2 * 60_000),
-          model: process.env.ORC_LEAD_MODEL || LEAD_DEFAULT_MODEL[this.config.aiCli],
-        });
-        this.clearAiKey(sessionKey);
-        return res.text;
-      },
-      runSingle: (ev) => this.runAiAndReply(ev),
-    };
-    return this._orcHost;
-  }
-
-  // -----------------------------------------------------------------------
   // Dispatch to AI CLI
   // -----------------------------------------------------------------------
 
@@ -1480,22 +1362,17 @@ export class AgentRunner {
     workspace: string,
     label: string,
     onStreamUpdate?: (text: string) => void,
-    /** "rw": the agent may emit [[remember]] lines (single-agent replies only) */
+    /** "rw": the agent may emit [[remember]] lines */
     memoryMode: "rw" | "ro" = "ro",
-    /** Per-call overrides (orc lead agent): no writes, short timeouts, own model */
-    run: { readOnly?: boolean; hardTimeoutMs?: number; staleTimeoutMs?: number; model?: string } = {},
   ): Promise<AiResult> {
     const { aiCli, codebuddy: cbConfig, cursor: curConfig, codex: codexConfig, claude: claudeConfig, gemini: geminiConfig, pi: piConfig, dsh: dshConfig } = this.config;
     // Per-chat override → this CLI's pinned default → let the CLI decide.
     // Without the middle step CodeBuddy silently falls back to its own (old) default
     // even though /model already reports the pinned one.
-    const model = run.model || models.get(chatId) || this.getDefaultModelName();
-    const { hardTimeoutMs, staleTimeoutMs } = run;
-    const roTools = run.readOnly ? READ_ONLY_DENY : undefined;
+    const model = models.get(chatId) || this.getDefaultModelName();
     const addDirs = this.resolveAddDirs(workspace, label);
 
     // Group announcement (= this chat's rules) + per-chat memory, every turn.
-    // Session keys look like "<chatId>" or "<chatId>#role:x" - the chat is the prefix.
     // Instructions are a platform capability (Feishu docx / Slack pinned message);
     // platforms without one (WeCom / Telegram) fall back to chat memory only.
     const chat = chatOf(chatId);
@@ -1506,7 +1383,6 @@ export class AgentRunner {
       isChatKey(chat) ? formatMemory(chat, { writable: memoryMode === "rw" }) : undefined,
       memoryMode === "rw" && process.env.WHISPER_WATCH_HINT !== "0" ? formatWatchContext(chat) : undefined,
       memoryMode === "rw" ? formatSendHint() : undefined,
-      memoryMode === "rw" && isChatKey(chat) && process.env.WHISPER_TASK_HINT !== "0" ? formatTaskHint() : undefined,
     );
     // CLIs without an append-system-prompt flag get it as a prompt prefix
     const prefixed = instructions ? `${instructions}\n\n---\n\n${prompt}` : prompt;
@@ -1523,9 +1399,6 @@ export class AgentRunner {
         appendSystemPrompt: instructions,
         // per-chat memory replaces the cwd-keyed Auto Memory; WHISPER_CB_AUTO_MEMORY=1 keeps it on
         disableAutoMemory: process.env.WHISPER_CB_AUTO_MEMORY !== "1",
-        disallowedTools: roTools,
-        hardTimeoutMs,
-        staleTimeoutMs,
       });
       return result;
     }
@@ -1540,9 +1413,6 @@ export class AgentRunner {
         agentBin: this.bins.cursorAgentBin,
         model,
         onStreamUpdate,
-        readOnly: run.readOnly,
-        hardTimeoutMs,
-        staleTimeoutMs,
       });
       return result;
     }
@@ -1558,9 +1428,6 @@ export class AgentRunner {
         model,
         onStreamUpdate,
         appendSystemPrompt: instructions,
-        readOnly: run.readOnly,
-        hardTimeoutMs,
-        staleTimeoutMs,
       });
       return result;
     }
@@ -1576,7 +1443,6 @@ export class AgentRunner {
         model,
         onStreamUpdate,
         appendSystemPrompt: instructions,
-        disallowedTools: roTools,
       });
       return result;
     }
@@ -1616,11 +1482,8 @@ export class AgentRunner {
         workspace,
         dshBin: this.bins.dshBin,
         addDirs,
-        readOnly: run.readOnly,
         // no --model in dsh headless: the model lives in ~/.dsh/settings.yaml
         onStreamUpdate,
-        hardTimeoutMs,
-        staleTimeoutMs,
       });
       return result;
     }

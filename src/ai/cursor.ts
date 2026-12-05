@@ -160,9 +160,9 @@ export interface RunCursorOptions {
   model?: string;
   onActivity?: (label: string) => void;
   onStreamUpdate?: (text: string) => void;
-  /** Raw stream-json events (tool calls etc.), for orc progress */
+  /** Raw stream-json events (tool calls etc.), for progress reporting */
   onEvent?: (ev: any) => void;
-  /** `--mode ask`: no edits (orc readonly roles, lead agent) */
+  /** `--mode ask`: no edits */
   readOnly?: boolean;
   /** Override AGENT_MAX_MS / AGENT_STALL_MS for this run (0 = off) */
   hardTimeoutMs?: number;
@@ -172,7 +172,7 @@ export interface RunCursorOptions {
 export function runCursor(opts: RunCursorOptions): Promise<AiResult> {
   const { prompt, chatId, config, workspace, onActivity } = opts;
   const bin = opts.agentBin || DEFAULT_BIN;
-  // Unset / "default" → auto: Cursor picks the model (same for the bot and orc workers)
+  // Unset / "default" → auto: Cursor picks the model
   const model = opts.model && opts.model !== "default" ? opts.model : "auto";
   const stallMs = opts.staleTimeoutMs ?? STALL_TIMEOUT_MS;
   const hardMs = opts.hardTimeoutMs ?? HARD_TIMEOUT_MS;

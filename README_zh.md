@@ -18,8 +18,6 @@
 
 📎 附件往返：群内发图片/文件自动下载到工作区；说「画个图发群里」「整理成 html 发我」，agent 会把图片、html、md、pdf 等发回群里（只发工作区和 /tmp 下的文件，`.env`、密钥类文件不会发送）。
 
-🧭 多 agent 团队（orc）：说「这个交给团队做，测试全过为止」，就由团队接手——预制流水线（开发、修 bug、调研、只审不改），或「监督者 + 执行者」的监督循环，完成门禁、不可逆操作确认等由代码把关；运行中随时用自然语言插话、回答提问、换模型。普通对话还是单 agent 处理，系统自动判断该交给谁。
-
 从 feishu-cursor 合并的特性：
 
 📋 管理台模式：私聊 = `/新任务` `/列表` `/归档`；每个工作群 = 独立 AI session
@@ -121,7 +119,7 @@ AGENT_10_DEEPSEEK_API_KEY=sk-xxx
 
 > 每组 Bot 必须使用**独立的机器人凭证**（不同飞书 `APP_ID` / 企微 Bot ID / Telegram token），否则长连接会互相抢事件。`AI_CLI` 也接受别名：`codex-cli`、`claude-code` / `claude-code-cli`、`gemini-cli`、`deepseek` / `deepseek-harness` / `dsh-cli`。完整的可选项（白名单、工作目录、Pi 的 provider 等）见 `.env.example`。
 
-> **dsh 说明：** 适配 `dsh --profile headless --json`，prompt 走 stdin、事件走 NDJSON、`--session-id` 续接；单 agent 与 orc 编排都能用（只读角色走 `--permission-mode read-only`，其余 `danger-full-access` + `--approval-policy never`（git 写 `index.lock` 需要完整权限））。两点限制来自 dsh 本身：headless 没有 `--model` 参数（模型在 dsh profile 的 `agent-default-model`（`~/.dsh/profiles/<profile>/cordis.patch.yml`），所以 `/model` 对 dsh 组不生效）；`--session-id` 只在同一 cwd 下有效（换工作区后首轮自动重开会话）。
+> **dsh 说明：** 适配 `dsh --profile headless --json`，prompt 走 stdin、事件走 NDJSON、`--session-id` 续接。两点限制来自 dsh 本身：headless 没有 `--model` 参数（模型在 dsh profile 的 `agent-default-model`（`~/.dsh/profiles/<profile>/cordis.patch.yml`），所以 `/model` 对 dsh 组不生效）；`--session-id` 只在同一 cwd 下有效（换工作区后首轮自动重开会话）。
 
 > **Codex 认证说明：** Codex 使用的是 OAuth 持久化认证（`codex login`），与 OpenAI API Key（`sk-xxx`）**不是同一回事**：
 >
@@ -187,35 +185,21 @@ sudo systemctl enable --now whisper-feishu
 | 「后台跑这个训练，跑完或出错叫我」 | 登记监控，等待期间不耗 token，跑完通知你 |
 | 「停掉监控」「别盯了」「训练那个监控关了」「监控全停了」 | 停止监控（被监控的进程不受影响）；有多个时会问你停哪个 |
 | 「记住：GPU 机器只有 2 张卡」 | 记入本群记忆，之后每轮都会带上 |
-| 「以后所有回复先给一句话结论」 | 提议写入群公告，你回「确认」才生效 |
-| 「这个交给团队做，测试全过为止」「让两个模型交叉评审一下」 | 交给多 agent 团队，群里出现任务卡片 |
-| 「#12 到哪了」「限流那个改用 redis」「先别推」「执行者换成 claude」「别每轮都刷屏」 | 交给主 agent，调整进行中的任务 |
-| 「回到单聊模式」「以后都走团队」 | 切换本群的分派方式 |
-
-**谁来处理：** 默认由代码按规则判断每条消息该给单 agent 还是主 agent（不额外调用模型，没有延迟）：
-- 说了要团队做、要反复迭代到达标、要换模型交叉评审、要切换模式 → 主 agent；
-- 提到进行中的任务（编号、标题里的词）、问进展、叫停、重试、换模型 → 主 agent；
-- 团队在等你回答问题、或主 agent 在等你确认时的简短回复 → 主 agent；
-- 在任务卡片的回复串里说话 → 主 agent；
-- 其余普通对话、带附件的消息 → 单 agent。
-
-判断错了也没关系：主 agent 发现只是普通问题会转回单 agent；单 agent 发现一件事需要团队（比如要反复迭代到测试全过）会自己转交。
 
 **兜底命令**（一般用不到）：
 | 指令 | 说明 |
 |------|------|
-| `/stop` `/cancel` `/停止` | 立即终止当前运行（绕过排队，含本群团队任务） |
+| `/stop` `/cancel` `/停止` | 立即终止当前运行（绕过排队） |
 | `/reset` `/重置` | 重置会话，清零累计 token |
 | `/model [id]` | 查看 / 切换模型（`/model default` 恢复默认） |
 | `/new [name]` | 创建新飞书群 = 全新独立会话（仅飞书，非管理台模式） |
 | `/review [焦点]` | 审视上一轮 bot 回复 |
 | `/status` `/sys` | 当前状态（CLI、模型、工作区）+ 机器资源 |
 | `/工作区 [路径\|项目名\|默认]` | 查看 / 切换本群工作区（也可以说「把工作目录切到 …」）；持久化，切换后对话上下文重开 |
+| `/watch` `/记忆` | 查看监控 / 本群记忆 |
 | `/help` | 帮助 |
 
-其他命令（`/mode`、`/task`、`/tasks`、`/orc`、`/watch`、`/记忆` 等）都还能用，完整列表见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
-
-团队任务需要当前工作区是 git 仓库。**已完全停用 worktree**：所有任务（含 loop）都直接在当前分支上原地跑，不再建独立分支/worktree。开工前工作区必须干净（有未提交改动会拒绝启动，commit 或 stash 后说「继续」），同一仓库同时只跑一个任务；不可逆操作（推送、部署等）必须你明确同意才会执行。
+完整说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 **管理台模式（`ADMIN_MODE=true`，Cursor 默认开启）：**
 
@@ -234,14 +218,13 @@ sudo systemctl enable --now whisper-feishu
 - 💾 **会话持久化** — 重启 bot 不丢会话历史（存储在 `state/state_<N>.json`）
 - 📊 **Token 统计** — 每次回复显示本轮 + 会话累计 token 用量
 
-**各平台差异：** 对话、群记忆、长任务监控、附件收发、多 agent 团队在三个平台都能用；下面这些受平台限制：
+**各平台差异：** 对话、群记忆、长任务监控、附件收发在各平台都能用；下面这些受平台限制：
 
 | | 飞书 | 企业微信（智能机器人） | Telegram |
 |---|---|---|---|
 | 群里收哪些消息 | 全部 | 只收 @ 机器人的 | 关闭隐私模式后全部，否则只收 @、回复和 /命令 |
 | 回复实时刷新 | ✅ 卡片 | ✅ 流式消息，约 5 分钟后收尾，结果另发 | ✅ 编辑消息（约 3 秒一刷） |
-| 监控 / 团队任务卡片原地刷新 | ✅ | ❌ 只发一次，结束时另发通知 | ✅ |
-| 团队任务的回复串 | ✅ 话题 | ❌ 直接发在群里 | ✅ 回复卡片那条消息 |
+| 监控卡片原地刷新 | ✅ | ❌ 只发一次，结束时另发通知 | ✅ |
 | 群公告当规则 | ✅ | ❌（用「记住…」代替） | ❌（用「记住…」代替） |
 | 建群：`/new`、管理台 `/新任务` | ✅ | ❌ | ❌ |
 | 收图片 / 文件 | ✅ | ✅（链接 5 分钟失效，收到即下载） | ✅（20MB 以内） |
@@ -263,7 +246,7 @@ python scripts/send.py "hello"
 
 ```bash
 npx tsc --noEmit                     # 类型检查
-npx tsx scripts/orc_check.ts         # 离线检查，另有 orc_loop_check / watch_check / memory_check / outgoing_check 等
+npx tsx scripts/watch_check.ts       # 离线检查；另有 memory_check / outgoing_check / workspace_check / marker_check 等
 ```
 
-`scripts/` 下 `orc_lead_check` 和带 `live` / `agent` 的脚本会调用真实模型或真实飞书（临时建群，测完解散），说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9。
+`scripts/` 下带 `live` / `agent` 的脚本会调用真实模型或真实飞书（临时建群，测完解散），说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。

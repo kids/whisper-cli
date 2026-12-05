@@ -7,7 +7,7 @@
 // (process / log / metrics / file / cmd — no LLM, no CLI process), keeps a
 // progress card up to date, and wakes the agent (or just notifies) when a
 // condition hits. Watches live in a JSON file with their next check time, so a
-// restart resumes them. (docs/orc architecture page: "长时任务与连接")
+// restart resumes them.
 //
 // Agent protocol (single-agent replies): a line
 //   [[watch]] {"title":"…","pid":123,"log":"/x/train.log","done":"finished", …}
@@ -509,7 +509,7 @@ export function stopWatches(): void {
 /**
  * Card == agent note, verbatim. No status icons, age, or stop hints — those are templates.
  * Empty note → show probe summary so the card is not a blank "train.log" while waiting
- * for the first keep/report（orc-loop 的 report 软叫醒是空操作，尤其依赖这一层兜底）.
+ * for the first keep/report.
  */
 export function renderWatchCard(w: Watch): string {
   const note = w.note?.trim();
@@ -595,7 +595,7 @@ export function buildReportPrompt(w: Watch, r: CheckResult): string {
 export const WAKE_ON_HINT =
   "`wake_on` 一命中就结束监控，只放作业因此停下的致命错误（如 Traceback、CUDA out of memory）；Error / retry / 失败 这类会自动重试的词别放，交给巡检看占比。指标里的 NaN/Inf 代码会自动检测，不用写。";
 
-/** How to look at a running job — shared by the chat agent's patrol and the orc supervisor's heartbeat */
+/** How to look at a running job — shared by the chat agent's patrol */
 export const PATROL =
   "你是在盯实验，不是看进度条。需要时自己读日志 / 指标文件看趋势，判断它是否还在有效推进目标：指标走向、产出质量（抽几条看）、报错 / 重试占比、速度和预计完成时间。" +
   "明显跑偏（指标不动或变坏、产出不对、大量报错重试、慢到不划算）就立刻处理——停掉、修正、重跑，不要等它跑完再说；只有正常才继续等。";
@@ -637,13 +637,7 @@ export function parseStopWatchIntent(text: string): StopWatchIntent | undefined 
   return { ids: [...new Set(ids)], all: /全部|所有|全都|统统|一起|(都|全)(给我)?(停|关|撤|删|取消|去掉|不要|不用)/.test(s) };
 }
 
-/** Watch that a supervisor-loop task is parked on (stopping it would strand the task) */
-export function loopTaskOf(w: Watch): number | undefined {
-  const m = /^orc-loop:(\d+)$/.exec(w.sessionKey);
-  return m ? Number(m[1]) : undefined;
-}
-
-export interface StopWatchPlan { stop: Watch[]; loopOwned: Watch[]; missing: number[]; ambiguous: Watch[] }
+export interface StopWatchPlan { stop: Watch[]; missing: number[]; ambiguous: Watch[] }
 
 const GENERIC = new Set(["监控", "盯着", "任务", "那个", "这个", "停止", "停掉", "取消", "关掉", "关闭", "结束", "删掉", "删除", "不要", "不用"]);
 /** Distinctive bits of a watch title: 2-char CJK windows and 3+ char latin/digit words */
@@ -658,27 +652,20 @@ function titleKeys(title: string): string[] {
 
 /** Which of this chat's active watches the words point at */
 export function planStopWatches(text: string, intent: StopWatchIntent, active: Watch[]): StopWatchPlan {
-  const plan: StopWatchPlan = { stop: [], loopOwned: [], missing: [], ambiguous: [] };
-  const take = (ws: Watch[]) => { for (const w of ws) (loopTaskOf(w) ? plan.loopOwned : plan.stop).push(w); };
+  const plan: StopWatchPlan = { stop: [], missing: [], ambiguous: [] };
   if (intent.ids.length) {
     for (const id of intent.ids) {
       const w = active.find((x) => x.id === id);
-      if (w) take([w]); else plan.missing.push(id);
+      if (w) plan.stop.push(w); else plan.missing.push(id);
     }
     return plan;
   }
-  const own = active.filter((w) => !loopTaskOf(w));
-  if (intent.all) { plan.stop = own; return plan; }
+  if (intent.all) { plan.stop = [...active]; return plan; }
   const t = text.toLowerCase();
   const byTitle = active.filter((w) => titleKeys(w.spec.title).some((k) => t.includes(k)));
-  if (byTitle.length === 1) { take(byTitle); return plan; }
-  if (byTitle.length > 1) {
-    const ownHits = byTitle.filter((w) => !loopTaskOf(w));
-    if (ownHits.length === 1) plan.stop = ownHits; else if (ownHits.length) plan.ambiguous = ownHits; else take(byTitle);
-    return plan;
-  }
-  if (own.length === 1) plan.stop = own;
-  else if (own.length > 1) plan.ambiguous = own;
-  else take(active);
+  if (byTitle.length === 1) { plan.stop = byTitle; return plan; }
+  if (byTitle.length > 1) { plan.ambiguous = byTitle; return plan; }
+  if (active.length === 1) plan.stop = active;
+  else if (active.length > 1) plan.ambiguous = active;
   return plan;
 }

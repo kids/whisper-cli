@@ -1,4 +1,4 @@
-// Offline check for src/memory.ts + the lead-agent remember/forget actions.
+// Offline check for src/memory.ts.
 //   npx tsx scripts/memory_check.ts
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +8,6 @@ const dir = mkdtempSync(join(tmpdir(), "chatmem-"));
 process.env.CHAT_MEMORY_DIR = dir;
 
 const mem = await import("../src/memory");
-const { parseLeadAction, buildLeadPrompt } = await import("../src/orc/chat");
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -67,17 +66,7 @@ check("bad subcommand → usage", mem.memoryCommand(A, "/记忆 foo")!.includes(
 // --- joinInstructions ---
 check("join skips empty", mem.joinInstructions(undefined, "", "x") === "x" && mem.joinInstructions() === undefined);
 check("join two blocks", mem.joinInstructions("a", "b") === "a\n\n---\n\nb");
-check("chatOf", mem.chatOf("oc_x#lead") === "oc_x");
-
-// --- lead actions ---
-const r1 = parseLeadAction('{"action":"remember","items":["以后训练日志放 /data/logs"]}');
-check("lead remember", "action" in r1 && r1.action === "remember" && r1.items[0] === "以后训练日志放 /data/logs");
-const r2 = parseLeadAction('{"action":"remember","text":"单条写法"}');
-check("lead remember (text fallback)", "action" in r2 && r2.action === "remember" && r2.items[0] === "单条写法");
-const r3 = parseLeadAction('{"action":"forget","ids":[2,"3"]}');
-check("lead forget", "action" in r3 && r3.action === "forget" && JSON.stringify(r3.ids) === "[2,3]");
-check("lead forget invalid", "error" in parseLeadAction('{"action":"forget","ids":["x"]}'));
-check("lead prompt mentions remember", buildLeadPrompt({ userText: "x", presetLine: "", tasks: [], presets: [], roles: [] }).includes("[[remember]]"));
+check("chatOf", mem.chatOf("oc_x#role:x") === "oc_x");
 
 console.log(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

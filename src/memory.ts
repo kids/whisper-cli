@@ -2,7 +2,7 @@
 // Per-chat memory — long-lived facts/preferences scoped to one group
 // =============================================================================
 // Why not CodeBuddy's Auto Memory: it is keyed by cwd, so chats sharing a repo
-// leak into each other, orc tasks share one cwd, and other CLIs never see it.
+// leak into each other, and other CLIs never see it.
 // This store is keyed by chatId, injected every turn next to the announcement,
 // and CLI-agnostic.
 //
@@ -10,8 +10,6 @@
 //   - commands: /记住 <text>, /记忆 [forget <n…> | clear]
 //   - single-agent replies: a line `[[remember]] …` / `[[forget]] 3,5` (stripped
 //     from the reply, applied by code)
-//   - orc lead agent: `remember` / `forget` actions
-// orc workers only read it (they never write group memory).
 // =============================================================================
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -23,7 +21,7 @@ export const MAX_INJECT_CHARS = 2500;
 export interface MemoryItem {
   id: number;
   text: string;
-  /** who wrote it: a command, the single agent, or the orc lead */
+  /** who wrote it: a command or the agent (legacy "lead" kept for old state files) */
   source: "user" | "agent" | "lead";
   createdAt: number;
 }

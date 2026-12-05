@@ -9,7 +9,6 @@ process.env.CHAT_MEMORY_DIR = mkdtempSync(join(tmpdir(), "chatmem-live-"));
 const { loadAllAgents } = await import("../src/config");
 const { runCodebuddy } = await import("../src/ai/codebuddy");
 const mem = await import("../src/memory");
-const { buildLeadPrompt, parseLeadAction } = await import("../src/orc/chat");
 
 const model = process.argv[2];
 const cfg = loadAllAgents(resolve(import.meta.dirname, "../.env")).find((a) => a.codebuddy)!.codebuddy!;
@@ -42,23 +41,6 @@ async function single() {
   check("single: '忘掉第 N 条' → [[forget]] N", ops4.forget.includes(id), JSON.stringify(ops4.forget));
 }
 
-async function lead() {
-  const cases: [string, string][] = [
-    ["记住：这个群的实验都跑在 8 卡 A100 机器上", "remember"],
-    ["第 1 条记忆删掉吧，不对了", "forget"],
-    ["以后所有回复都先给一句话结论，再展开细节", "announce"],
-    ["给订单服务加一个幂等键校验", "submit"],
-  ];
-  const memBlock = "【本群记忆】\n[1] 训练日志统一放在 /data/logs/exp";
-  await Promise.all(cases.map(async ([msg, want], i) => {
-    const prompt = buildLeadPrompt({ userText: msg, presetLine: "dev: plan → impl → review → test", tasks: [], presets: ["dev", "fix"], roles: ["planner", "implementer", "critic", "tester"] });
-    const r = await run(prompt, `mem-lead-${i}`, memBlock);
-    const a = parseLeadAction(r.text);
-    const got = "action" in a ? a.action : `error:${a.error}`;
-    check(`lead: ${msg.slice(0, 18)}… → ${want}`, got === want, `got=${got}`);
-  }));
-}
-
 async function autoMemory() {
   // Does CodeBuddy Auto Memory write under -p, and does the env switch stop it?
   const slug = (p: string) => p.replace(/^\//, "").replace(/[\/_.]/g, "-");
@@ -76,6 +58,6 @@ async function autoMemory() {
 }
 
 const t0 = Date.now();
-await Promise.all([single(), lead(), autoMemory()]);
+await Promise.all([single(), autoMemory()]);
 console.log(`\n${failed ? `${failed} FAILED` : "all passed"} in ${Math.round((Date.now() - t0) / 1000)}s`);
 process.exit(failed ? 1 : 0);
