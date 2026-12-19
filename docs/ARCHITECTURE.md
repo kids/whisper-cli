@@ -45,7 +45,7 @@
 | 回复实时刷新 | ✅ 卡片 | ✅ 流式，约 5 分钟后收尾 | ✅ 编辑消息 | ✅ |
 | 监控卡片原地刷新 | ✅ | ❌ 只发一次 | ✅ | ✅ |
 | 群公告当规则 | ✅ | ❌（用「记住…」） | ❌（用「记住…」） | 钉选消息（若实现） |
-| 建群 `/new`、管理台 | ✅ | ❌ | ❌ | ❌ |
+| 建群 `/new`、管理台 | ✅ | ❌ | ❌ | ✅ 私有频道 `{device}-{harness}-{project}`（`conversations.create` + invite，`name_taken` 加后缀重试）；Slack 用 `!` 前缀（`!new <项目>`、`!list`、`!archive`） |
 | 收/发图片与文件 | ✅ | ✅ | ✅（≤20MB） | ✅ |
 
 ## 2. 一条消息的路径
@@ -114,5 +114,5 @@
 | `marker_check.ts` | 协议标记离线一致性 |
 | `watch_check.ts` / `memory_check.ts` / `outgoing_check.ts` / `workspace_check.ts` | 对应模块离线检查 |
 | `runner_wiring_check.ts` | AgentRunner 接线冒烟 |
-| `im_check.ts` / `slack_check.ts` | 平台适配 |
+| `im_check.ts` / `slack_check.ts` | 平台适配（Slack 含 `!` 命令前缀、频道命名/项目参数、`conversations.create` + invite） |
 | `*live*` / `*agent*` | 真实模型或真实飞书（慎用） |

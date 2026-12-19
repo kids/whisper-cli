@@ -104,6 +104,8 @@ AGENT_8_TELEGRAM_BOT_TOKEN=123456:ABC-xxx
 # Group 9: Slack (Socket Mode) ↔ CodeBuddy
 AGENT_9_PLATFORM=slack
 AGENT_9_AI_CLI=codebuddy
+AGENT_9_ADMIN_MODE=true            # DM admin console; Slack commands use ! prefix, e.g. !new <project>
+# AGENT_9_DEVICE=mybox             # optional: device in channel name {device}-{harness}-{project}
 AGENT_9_CODEBUDDY_API_KEY=ck_xxx
 AGENT_9_SLACK_BOT_TOKEN=xoxb-xxx
 AGENT_9_SLACK_APP_TOKEN=xapp-xxx
@@ -194,7 +196,7 @@ Just talk in the group (in WeCom groups, @ the bot) — all configured agent gro
 | `/stop` `/cancel` | Stop the current run immediately (bypasses the queue) |
 | `/reset` | Reset session + clear cumulative tokens |
 | `/model [id]` | List / switch models (`/model default` to reset) |
-| `/new [name]` | Create a new Feishu group = fresh session (Feishu only, non-admin mode) |
+| `/new [name]` | Create a new Feishu group = fresh session (non-admin); Slack uses `!new <project>` for a private channel |
 | `/review [focus]` | Critique the previous bot reply |
 | `/status` `/sys` | Agent status (CLI, model, workspace) + host resources |
 | `/workspace [path\|project\|default]` | Show / switch this chat's workspace (also 「把工作目录切到 …」); persisted, starts a fresh session |
@@ -205,7 +207,7 @@ Full details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 **Admin mode (`ADMIN_MODE=true`, on by default for Cursor):**
 
-DM only:
+DM only (Feishu uses `/`; Slack intercepts `/` in the composer, so Slack uses `!`):
 
 | Command | Description |
 |---------|-------------|
@@ -213,6 +215,7 @@ DM only:
 | `/新任务 finch:<instruction>` | Create the group and run immediately |
 | `/列表` | Active task groups |
 | `/归档 <n>` | Archive a task |
+| Slack: `!new <project>[:<first prompt>]` | Create private channel `{device}-{harness}-{project}`, bound to the project workspace; `!list` `!archive` `!help` likewise |
 
 In work groups just send natural language; `project:instruction` routing via `projects.json`.
 

@@ -2,7 +2,9 @@
 // wire text → plain text, markdown → mrkdwn, chunking, id parsing, event mapping
 // (mentions, threads, attachments, dedupe, bot echo), and chat.update wiring.
 //   npx tsx scripts/slack_check.ts
-import { SlackClient, chunkSlackText, parseSlackMsgKey, slChatKey, slackToPlain } from "../src/platform/slack";
+import { SlackClient, chunkSlackText, parseSlackMsgKey, slChatKey, slackCommandText, slackToPlain } from "../src/platform/slack";
+import { buildSessionChannelName, harnessShortName, sanitizeSlackChannelName } from "../src/channel-name";
+import { parseProjectArg } from "../src/projects";
 import { markdownToSlackMrkdwn } from "../src/post";
 import { PLATFORM_LABEL, isChatKey } from "../src/platform/types";
 
@@ -44,6 +46,25 @@ eq("id: chat key", slChatKey("C123"), "sl_C123");
 eq("id: msg key parse", parseSlackMsgKey("sl_C123:1712345678.123456"), { channel: "C123", ts: "1712345678.123456" });
 check("id: bad key", parseSlackMsgKey("sl_C:abc") === undefined);
 check("id: isChatKey + label", isChatKey("sl_C1") && PLATFORM_LABEL.slack === "Slack");
+
+// ---- command prefix, channel naming, project arg ----------------------------
+eq("cmd: !new → /new", slackCommandText("!new whisper-cli"), "/new whisper-cli");
+eq("cmd: plain untouched", slackCommandText("hello"), "hello");
+eq("cmd: !! untouched", slackCommandText("!!x"), "!!x");
+eq("name: harness cb", harnessShortName("codebuddy"), "cb");
+eq("name: slack sanitize", sanitizeSlackChannelName("VM-7-49-tencentos-cb-kids.github.io"), "vm-7-49-tencentos-cb-kids-github-io");
+eq("name: device-harness-project", buildSessionChannelName("VM-1", "codebuddy", "whisper-cli"), "vm-1-cb-whisper-cli");
+check("name: <=80 chars", sanitizeSlackChannelName("a".repeat(100)).length === 80);
+eq("name: non-ascii fallback", sanitizeSlackChannelName("🤖 · 中文"), "whisper");
+{
+  const p1 = parseProjectArg("whisper-cli");
+  const p2 = parseProjectArg("kids.github.io:跑测试");
+  const p3 = parseProjectArg("Whisper-CLI 看下日志");
+  check("project arg: bare", p1?.key === "whisper-cli" && p1.prompt === "", p1);
+  check("project arg: colon prompt", p2?.key === "kids.github.io" && p2.prompt === "跑测试", p2);
+  check("project arg: whitespace prompt / case-insensitive", p3?.key === "whisper-cli" && p3.prompt === "看下日志", p3);
+  check("project arg: unknown rejected", parseProjectArg("重构 auth") === undefined);
+}
 
 // ---- event mapping ----------------------------------------------------------
 async function events(): Promise<void> {
@@ -106,7 +127,42 @@ async function update(): Promise<void> {
   }
 }
 
+// ---- conversations.create + invite wiring -----------------------------------
+async function createChat(): Promise<void> {
+  const c: any = new SlackClient({ botToken: "xoxb-test", appToken: "xapp-test", apiBase: "https://slack.test/api" });
+  const calls: any[] = [];
+  let creates = 0;
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (url: any, init: any) => {
+    const path = String(url).slice("https://slack.test/api/".length);
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    calls.push({ path, body });
+    if (path === "conversations.create") {
+      creates++;
+      if (creates === 1) return new Response(JSON.stringify({ ok: false, error: "name_taken" }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, channel: { id: "C123", name: body.name } }), { status: 200 });
+    }
+    if (path === "conversations.invite") {
+      return new Response(JSON.stringify({ ok: false, error: "missing_scope" }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as any;
+  try {
+    const r = await c.createSessionChat("VM-1 cb whisper-cli", "U1");
+    const creates2 = calls.filter((x) => x.path === "conversations.create");
+    const invite = calls.find((x) => x.path === "conversations.invite");
+    check("create: sanitized + private", creates2[0]?.body.name === "vm-1-cb-whisper-cli" && creates2[0]?.body.is_private === true, creates2[0]);
+    check("create: name_taken retries with suffix", creates2[1]?.body.name === "vm-1-cb-whisper-cli-2", creates2[1]);
+    check("create: invite owner", invite?.body.channel === "C123" && invite?.body.users === "U1", invite);
+    check("create: returns sl_ id + surfaces invite error",
+      r.chatId === "sl_C123" && r.message.includes("#vm-1-cb-whisper-cli-2") && r.message.includes("missing_scope"), r);
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+
 await events();
 await update();
+await createChat();
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

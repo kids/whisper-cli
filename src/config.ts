@@ -5,6 +5,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execSync } from "node:child_process";
+import { hostname } from "node:os";
 import type { AgentConfig, AiCli, Platform } from "./types";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -131,7 +132,8 @@ function parseGroup(raw: RawGroup): AgentConfig | null {
       (e.ALLOWLIST || e.FEISHU_ALLOWLIST || "").split(",").map((s) => s.trim()).filter(Boolean),
     ),
     adminMode,
-    adminChatId: e.FEISHU_ADMIN_CHAT_ID || e.FEISHU_CHAT_ID || undefined,
+    adminChatId: e.FEISHU_ADMIN_CHAT_ID || e.FEISHU_CHAT_ID || e.SLACK_ADMIN_CHAT_ID || e.ADMIN_CHAT_ID || undefined,
+    device: e.DEVICE || hostname().split(".")[0] || "device",
   };
 
   // Platform-specific
@@ -173,10 +175,10 @@ function parseGroup(raw: RawGroup): AgentConfig | null {
     }
     config.slack = { botToken, appToken, apiBase: e.SLACK_API_BASE || undefined };
   }
-  // admin console (/新任务 creates groups) needs Feishu group creation
-  if (platform !== "feishu" && config.adminMode) {
-    console.warn(`[config] AGENT_${raw.index}: ADMIN_MODE is Feishu-only, ignored on ${platform}`);
-    config.adminMode = false;
+  // ADMIN_MODE is no longer Feishu-only: Slack supports creating private channels
+  // too. WeCom / Telegram cannot create chats, so warn but leave the choice to the user.
+  if (config.adminMode && platform !== "feishu" && platform !== "slack") {
+    console.warn(`[config] AGENT_${raw.index}: ADMIN_MODE on ${platform} cannot create new chats; /新任务 will fail`);
   }
 
   // CLI-specific

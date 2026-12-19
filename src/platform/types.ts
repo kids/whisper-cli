@@ -9,9 +9,9 @@
 // Capabilities differ; adapters degrade instead of failing:
 //   - updateCardMessage: Feishu/Telegram edit in place; WeCom only while the
 //     reply stream for the triggering message is open (≈5 min), else false
-//   - replyInThread: Feishu thread, Telegram reply-to, WeCom → false (caller posts)
-//   - createSessionChat: Feishu only
-//   - group announcement: Feishu only (see larkOf in ./feishu)
+//   - replyInThread: Feishu thread, Telegram reply-to, Slack thread_ts, WeCom → false (caller posts)
+//   - createSessionChat: Feishu group / Slack private channel
+//   - group announcement: Feishu only (see larkOf in ./feishu); Slack uses a pinned message
 // =============================================================================
 import type { AgentFile, AgentImage, IncomingAttachment, Platform } from "../types";
 

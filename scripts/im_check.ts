@@ -37,13 +37,16 @@ const tmp = mkdtempSync(join(tmpdir(), "im-check-"));
     "AGENT_2_PLATFORM=telegram", "AGENT_2_AI_CLI=claude", "AGENT_2_TELEGRAM_BOT_TOKEN=123:abc",
     "AGENT_3_PLATFORM=tg", "AGENT_3_AI_CLI=claude",
     "AGENT_4_PLATFORM=wecom", "AGENT_4_AI_CLI=claude", "AGENT_4_WECOM_BOT_ID=only-id",
+    "AGENT_5_PLATFORM=slack", "AGENT_5_AI_CLI=codebuddy", "AGENT_5_CODEBUDDY_API_KEY=ck", "AGENT_5_SLACK_BOT_TOKEN=xoxb-x", "AGENT_5_SLACK_APP_TOKEN=xapp-x", "AGENT_5_ADMIN_MODE=1", "AGENT_5_DEVICE=mybox",
   ].join("\n"));
   const agents = loadAllAgents(env);
   const a1 = agents.find((a) => a.index === 1);
   const a2 = agents.find((a) => a.index === 2);
+  const a5 = agents.find((a) => a.index === 5);
   check("wecom group parsed (bot id + secret)", a1?.platform === "wecom" && a1.wecom?.botId === "aibX" && a1.wecom?.secret === "s3");
-  check("ADMIN_MODE ignored off Feishu", a1?.adminMode === false);
+  check("ADMIN_MODE kept off Feishu-only restriction", a1?.adminMode === true);
   check("telegram group parsed", a2?.platform === "telegram" && a2.telegram?.botToken === "123:abc");
+  check("Slack group keeps ADMIN_MODE + device", a5?.platform === "slack" && a5.adminMode === true && a5.device === "mybox", a5 && { adminMode: a5.adminMode, device: a5.device });
   check("groups missing credentials skipped", !agents.some((a) => a.index === 3 || a.index === 4), agents.map((a) => a.index));
 }
 

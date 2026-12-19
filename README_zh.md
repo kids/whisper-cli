@@ -103,6 +103,8 @@ AGENT_8_TELEGRAM_BOT_TOKEN=123456:ABC-xxx
 # 第 9 组：Slack（Socket Mode）↔ CodeBuddy
 AGENT_9_PLATFORM=slack
 AGENT_9_AI_CLI=codebuddy
+AGENT_9_ADMIN_MODE=true            # 私聊管理台；Slack 命令用 ! 前缀，如 !new <项目>
+# AGENT_9_DEVICE=mybox             # 可选：频道名 {device}-{harness}-{project} 的 device，默认 hostname
 AGENT_9_CODEBUDDY_API_KEY=ck_xxx
 AGENT_9_SLACK_BOT_TOKEN=xoxb-xxx
 AGENT_9_SLACK_APP_TOKEN=xapp-xxx
@@ -192,7 +194,7 @@ sudo systemctl enable --now whisper-feishu
 | `/stop` `/cancel` `/停止` | 立即终止当前运行（绕过排队） |
 | `/reset` `/重置` | 重置会话，清零累计 token |
 | `/model [id]` | 查看 / 切换模型（`/model default` 恢复默认） |
-| `/new [name]` | 创建新飞书群 = 全新独立会话（仅飞书，非管理台模式） |
+| `/new [name]` | 创建新飞书群 = 全新独立会话（非管理台）；Slack 用 `!new <项目>` 建私有频道 |
 | `/review [焦点]` | 审视上一轮 bot 回复 |
 | `/status` `/sys` | 当前状态（CLI、模型、工作区）+ 机器资源 |
 | `/工作区 [路径\|项目名\|默认]` | 查看 / 切换本群工作区（也可以说「把工作目录切到 …」）；持久化，切换后对话上下文重开 |
@@ -203,13 +205,15 @@ sudo systemctl enable --now whisper-feishu
 
 **管理台模式（`ADMIN_MODE=true`，Cursor 默认开启）：**
 
-私聊专用：
+私聊专用（飞书用 `/` 前缀；Slack 因客户端会拦截 `/`，统一用 `!` 前缀）：
+
 | 指令 | 说明 |
 |------|------|
 | `/新任务 标题` | 建群，开新 AI session |
 | `/新任务 finch:首条指令` | 建群并立即执行 |
 | `/列表` | 活跃任务群 |
 | `/归档 编号` | 归档任务 |
+| Slack：`!new <项目>[:首条指令]` | 建私有频道 `{device}-{harness}-{project}` 并绑定项目工作区；`!list` `!archive` `!help` 同理 |
 
 工作群内直接发自然语言；支持 `项目名:指令` 路由（见 `projects.json`），路由后本群工作区随之切换并保存。
 

@@ -52,6 +52,8 @@ export interface AgentConfig {
   adminMode?: boolean;
   /** Configured admin p2p chat_id (optional; auto-recorded on first p2p) */
   adminChatId?: string;
+  /** Device label used in Slack channel names ({device}-{harness}-{project}); defaults to hostname */
+  device?: string;
 }
 
 export interface FeishuConfig {

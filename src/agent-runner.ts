@@ -4,10 +4,12 @@
 // =============================================================================
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { resolve } from "node:path";
+import { hostname } from "node:os";
 import type { AgentConfig, AiResult, CumulativeUsage, AgentState } from "./types";
 import { emptyCumulativeUsage } from "./types";
 import { FeishuClient, buildPromptWithAttachments } from "./platform/feishu";
-import { SlackClient } from "./platform/slack";
+import { SlackClient, slackCommandText } from "./platform/slack";
+import { buildSessionChannelName } from "./channel-name";
 import { WeComClient } from "./platform/wecom";
 import { TelegramClient } from "./platform/telegram";
 import { PLATFORM_LABEL, isChatKey, type ChatEvent, type ImClient } from "./platform/types";
@@ -63,7 +65,7 @@ import {
   setDshSession,
   getDshSession,
 } from "./ai/dsh";
-import { getProjects, loadProjects, matchProjectPrefix, routePrompt, watchProjects } from "./projects";
+import { getProjects, loadProjects, matchProjectPrefix, parseProjectArg, routePrompt, watchProjects } from "./projects";
 import { getChatInstructions } from "./announcement";
 import {
   applyMemoryOps, chatOf, extractMemoryOps, forgetMemory, formatMemory, isWorkspaceMemory, joinInstructions, listMemory, memoryCommand,
@@ -399,11 +401,15 @@ export class AgentRunner {
       if (this.config.adminMode) {
         const adminChat = this.config.adminChatId || getStore().adminChatId;
         if (adminChat) {
+          const p = this.commandPrefix;
+          const slack = this.config.platform === "slack";
           setTimeout(() => {
             this.im?.sendMarkdown(adminChat, [
               `**${this.config.name} 已上线**`,
-              "私聊发 `/帮助` 或 `/新任务 测试`",
-              "工作群内直接对话；`/review` 审视上一轮；`/stop` 终止",
+              slack
+                ? `私聊发 \`${p}help\` 或 \`${p}new <项目>\``
+                : `私聊发 \`${p}帮助\` 或 \`${p}新任务 测试\``,
+              `${slack ? "工作频道" : "工作群"}内直接对话；\`${p}review\` 审视上一轮；\`${p}stop\` 终止`,
             ].join("\n")).catch((e) => console.warn("[startup notify]", e));
           }, 3000);
         }
@@ -426,11 +432,41 @@ export class AgentRunner {
   // -----------------------------------------------------------------------
 
   private handleMessage(ev: ChatEvent): void {
-    if (isStopCommand(ev.text)) {
-      this.handleStop(ev);
+    const cmdEv = this.commandEvent(ev);
+    if (isStopCommand(cmdEv.text)) {
+      this.handleStop(cmdEv);
       return;
     }
     enqueue(ev.chatId, () => this.processMessage(ev));
+  }
+
+  /** Command prefix shown to users: Slack uses `!` (Slack intercepts `/`), others `/`. */
+  private get commandPrefix(): string {
+    return this.config.platform === "slack" ? "!" : "/";
+  }
+
+  /** Slack turns a leading `!cmd` into `/cmd` before the shared handlers; original text is kept for non-commands. */
+  private commandEvent(ev: ChatEvent): ChatEvent {
+    if (this.config.platform !== "slack") return ev;
+    const text = slackCommandText(ev.text);
+    return text === ev.text ? ev : { ...ev, text };
+  }
+
+  /** {device}-{harness}-{project} for Slack private channels. */
+  private slackChannelName(project: string): string {
+    const device = this.config.device || hostname().split(".")[0] || "device";
+    return buildSessionChannelName(device, this.config.aiCli, project);
+  }
+
+  private slackProjectArgError(raw: string): string {
+    const token = raw.trim().split(/\s+/)[0]?.replace(/[:：]+$/, "") || raw.trim();
+    const names = Object.keys(getProjects().projects);
+    const p = this.commandPrefix;
+    return [
+      token ? `未知项目「${token}」。` : "",
+      `用法：\`${p}new <项目>\`（可选 \`<项目>:首条指令\`），频道名会自动生成 {device}-{harness}-{project}。`,
+      names.length ? `可用项目：${names.map((n) => `\`${n}\``).join(" ")}` : "（projects.json 里还没有配置项目）",
+    ].filter(Boolean).join("\n");
   }
 
   private async processMessage(ev: ChatEvent): Promise<void> {
@@ -470,9 +506,12 @@ export class AgentRunner {
       // Group must be a registered task
       const task = getTaskByChatId(ev.chatId);
       if (!task) {
+        const p = this.commandPrefix;
         await this.im?.sendToChat(
           ev.chatId,
-          "此群未注册或已归档。请在 Bot 私聊发 `/新任务` 创建。",
+          this.config.platform === "slack"
+            ? `此频道未注册或已归档。请在 Bot 私聊（DM）发 \`${p}new <项目>\` 创建。`
+            : "此群未注册或已归档。请在 Bot 私聊发 `/新任务` 创建。",
         );
         return;
       }
@@ -499,6 +538,7 @@ export class AgentRunner {
   // -----------------------------------------------------------------------
 
   private async handleAdminMessage(ev: ChatEvent): Promise<void> {
+    ev = this.commandEvent(ev);
     const im = this.im!;
     const trimmed = ev.text.trim();
     setAdminChat(ev.chatId);
@@ -506,20 +546,37 @@ export class AgentRunner {
 
     if (!trimmed) return;
 
+    const slack = this.config.platform === "slack";
+    const p = this.commandPrefix;
+
     if (/^\/(help|帮助)\s*$/i.test(trimmed)) {
       const projects = Object.keys(getProjects().projects);
+      const cmdRows = slack
+        ? [
+            `- \`${p}new <项目>\` — 建私有频道并开始新 session（频道名 {device}-{harness}-{project}）`,
+            `- \`${p}new <项目>:首条指令\` — 建频道并立即执行`,
+            `- \`${p}list\` — 活跃任务频道`,
+            `- \`${p}archive 编号\` — 归档任务（频道保留，不再响应）`,
+            `- \`${p}status\` — 服务状态`,
+            `- \`${p}help\` — 本帮助`,
+          ]
+        : [
+            "- `/新任务 标题` — 建群并开始新 session",
+            "- `/新任务 finch:首条指令` — 建群并立即执行",
+            "- `/列表` — 活跃任务群",
+            "- `/归档 编号` — 归档任务（群保留，不再响应）",
+            "- `/状态` — 服务状态",
+            "- `/help` — 本帮助",
+          ];
       await im.sendMarkdown(ev.chatId, [
         `**${this.config.name} 管理台**（私聊专用）`,
         "",
-        "- `/新任务 标题` — 建群并开始新 session",
-        "- `/新任务 finch:首条指令` — 建群并立即执行",
-        "- `/列表` — 活跃任务群",
-        "- `/归档 编号` — 归档任务（群保留，不再响应）",
-        "- `/状态` — 服务状态",
-        "- `/help` — 本帮助",
+        ...cmdRows,
         "",
-        "**工作群内**直接发消息即可与 AI 对话（支持 `项目名:指令`）",
-        "工作群内 `/stop` 终止；`/review` 审视上一轮回复",
+        slack
+          ? `**工作频道内**直接发消息即可与 AI 对话（支持 \`项目名:指令\`；命令前缀用 \`${p}\`，如 \`${p}stop\`、\`${p}review\`）`
+          : "**工作群内**直接发消息即可与 AI 对话（支持 `项目名:指令`）",
+        slack ? "" : "工作群内 `/stop` 终止；`/review` 审视上一轮回复",
         "",
         projects.length ? `项目: ${projects.join("、")}` : "（未配置 projects.json）",
       ].join("\n"));
@@ -529,6 +586,25 @@ export class AgentRunner {
     const newTask = trimmed.match(/^\/(新任务|new|task)\s+(.+)/is);
     if (newTask) {
       const rest = newTask[2].trim();
+      if (slack) {
+        const parsed = parseProjectArg(rest);
+        if (!parsed) {
+          await im.sendToChat(ev.chatId, this.slackProjectArgError(rest));
+          return;
+        }
+        const target = resolveWorkspaceTarget(parsed.key);
+        if (!target.ok) {
+          await im.sendToChat(ev.chatId, target.reason);
+          return;
+        }
+        const title = parsed.prompt ? titleFromPrompt(parsed.prompt) : parsed.key;
+        await this.createNewTask(ev, title, parsed.prompt || undefined, {
+          channelName: this.slackChannelName(parsed.key),
+          project: parsed.key,
+          workspace: target.ws.workspace,
+        });
+        return;
+      }
       const projectRoute = rest.match(/^(\S+?)[:\uff1a]\s*(.+)/s);
       if (projectRoute && getProjects().projects[projectRoute[1].toLowerCase()]) {
         await this.createNewTask(ev, titleFromPrompt(projectRoute[2]), rest);
@@ -539,21 +615,32 @@ export class AgentRunner {
     }
 
     if (/^\/(新任务|new|task)\s*$/i.test(trimmed)) {
-      await im.sendToChat(ev.chatId, "请提供任务标题，例如：`/新任务 重构 auth`");
+      await im.sendToChat(
+        ev.chatId,
+        slack
+          ? `请提供项目名，例如：\`${p}new ${Object.keys(getProjects().projects)[0] || "whisper-cli"}\``
+          : "请提供任务标题，例如：`/新任务 重构 auth`",
+      );
       return;
     }
 
     if (/^\/(列表|list|任务)\s*$/i.test(trimmed)) {
       const tasks = listTasks(true);
       if (tasks.length === 0) {
-        await im.sendToChat(ev.chatId, "暂无活跃任务。发送 `/新任务 标题` 创建。");
+        await im.sendToChat(
+          ev.chatId,
+          slack ? `暂无活跃任务。发送 \`${p}new <项目>\` 创建。` : "暂无活跃任务。发送 `/新任务 标题` 创建。",
+        );
         return;
       }
       const lines = tasks.map((t, i) => {
         const sess = t.cursorSessionId ? `\`${t.cursorSessionId.slice(0, 8)}\`` : "（未开始）";
         return `**${i + 1}. ${t.title}** [${t.projectLabel}]\n   ${formatRelativeTime(t.lastActiveAt)} · session ${sess}\n   \`${t.chatId}\``;
       });
-      await im.sendMarkdown(ev.chatId, `**活跃任务 (${tasks.length})**\n\n${lines.join("\n\n")}\n\n归档: \`/归档 编号\``);
+      await im.sendMarkdown(
+        ev.chatId,
+        `**活跃任务 (${tasks.length})**\n\n${lines.join("\n\n")}\n\n归档: \`${slack ? `${p}archive` : "/归档"} 编号\``,
+      );
       return;
     }
 
@@ -567,12 +654,18 @@ export class AgentRunner {
         task = tasks[num - 1];
       }
       if (!task) {
-        await im.sendToChat(ev.chatId, `未找到任务「${arg}」。发送 \`/列表\` 查看。`);
+        await im.sendToChat(ev.chatId, `未找到任务「${arg}」。发送 \`${slack ? `${p}list` : "/列表"}\` 查看。`);
         return;
       }
       archiveTask(task.chatId);
-      await im.sendToChat(task.chatId, "📦 此任务已由管理台归档，群内消息不再触发 AI。");
-      await im.sendMarkdown(ev.chatId, `已归档: **${task.title}**\n群 \`${task.chatId}\` 仍保留。`);
+      await im.sendToChat(
+        task.chatId,
+        slack ? "📦 此任务已由管理台归档，频道内消息不再触发 AI。" : "📦 此任务已由管理台归档，群内消息不再触发 AI。",
+      );
+      await im.sendMarkdown(
+        ev.chatId,
+        `已归档: **${task.title}**\n${slack ? "频道" : "群"} \`${task.chatId}\` 仍保留。`,
+      );
       return;
     }
 
@@ -590,40 +683,55 @@ export class AgentRunner {
     }
 
     if (trimmed.startsWith("/")) {
-      await im.sendToChat(ev.chatId, "未知管理指令。发送 `/帮助` 查看。\n普通指令请在工作群内发送。");
+      await im.sendToChat(ev.chatId, `未知管理指令。发送 \`${p}help\` 查看。\n普通指令请在工作${slack ? "频道" : "群"}内发送。`);
       return;
     }
 
-    await im.sendMarkdown(ev.chatId, [
-      "这是 **管理私聊**，不直接执行 AI。",
-      "",
-      "- `/新任务 重构 auth` — 建群开新 session",
-      "- `/列表` — 查看任务群",
-      "",
-      "已有任务群？进群直接对话即可。",
-    ].join("\n"));
+    await im.sendMarkdown(ev.chatId, slack
+      ? [
+          "这是 **管理私聊**，不直接执行 AI。",
+          "",
+          `- \`${p}new <项目>\` — 建私有频道开新 session`,
+          `- \`${p}new <项目>:首条指令\` — 建频道并立即执行`,
+          `- \`${p}list\` — 查看任务频道`,
+          "",
+          "已有任务频道？进频道直接对话即可。",
+        ].join("\n")
+      : [
+          "这是 **管理私聊**，不直接执行 AI。",
+          "",
+          "- `/新任务 重构 auth` — 建群开新 session",
+          "- `/列表` — 查看任务群",
+          "",
+          "已有任务群？进群直接对话即可。",
+        ].join("\n"));
   }
 
   private async createNewTask(
     ev: ChatEvent,
     title: string,
     firstPrompt?: string,
+    opts?: { channelName?: string; project?: string; workspace?: string },
   ): Promise<void> {
     const im = this.im!;
     if (!im.createSessionChat) {
       await im.sendToChat(ev.chatId, `${PLATFORM_LABEL[im.platform]}机器人不能自己建群；请手动拉群后把机器人加进来。`);
       return;
     }
-    const routed = firstPrompt
-      ? routePrompt(firstPrompt)
-      : routePrompt("", { workspace: this.workdir, label: getProjects().default_project || "default" });
-    const groupName = `🤖 ${this.config.aiCli} · ${title}`.slice(0, 50);
+    const routed = opts?.workspace
+      ? { workspace: opts.workspace, label: opts.project || getProjects().default_project || "default", prompt: firstPrompt || "" }
+      : firstPrompt
+        ? routePrompt(firstPrompt)
+        : routePrompt("", { workspace: this.workdir, label: getProjects().default_project || "default" });
+    const groupName = opts?.channelName || `🤖 ${this.config.aiCli} · ${title}`.slice(0, 50);
+    const slack = this.config.platform === "slack";
+    const p = this.commandPrefix;
 
     try {
-      await im.sendToChat(ev.chatId, `正在创建群「${groupName}」…`);
+      await im.sendToChat(ev.chatId, `${slack ? "正在创建频道" : "正在创建群"}「${groupName}」…`);
       const openId = ev.senderOpenId || getStore().adminOpenId;
       if (!openId) {
-        await im.sendToChat(ev.chatId, "未知用户 open_id，请先在私聊发一条消息。");
+        await im.sendToChat(ev.chatId, slack ? "未知 Slack 用户 id，请先在私聊发一条消息。" : "未知用户 open_id，请先在私聊发一条消息。");
         return;
       }
 
@@ -644,16 +752,16 @@ export class AgentRunner {
       await im.sendMarkdown(chatId, [
         `**${groupName}** 已就绪`,
         `- 工作区: \`${routed.label}\` → ${routed.workspace}`,
-        `- 在此群对话即与 ${this.config.aiCli} 交互`,
-        `- \`/stop\` 终止；\`/review\` 审视上一轮；每轮末尾附 token 用量`,
-        `- 管理请回 Bot 私聊发 \`/列表\` \`/归档\``,
+        `- 在此${slack ? "频道" : "群"}对话即与 ${this.config.aiCli} 交互`,
+        `- \`${p}stop\` 终止；\`${p}review\` 审视上一轮；每轮末尾附 token 用量`,
+        `- 管理请回 Bot 私聊发 \`${p}list\` \`${p}archive\``,
       ].join("\n"));
 
       await im.sendMarkdown(ev.chatId, [
-        `✅ 已创建任务群`,
+        `✅ 已创建任务${slack ? "频道" : "群"}`,
         `- 标题: **${title}**`,
         `- chat_id: \`${chatId}\``,
-        firstPrompt ? `- 正在群内执行首条指令…` : `- 请进群发送第一条指令`,
+        firstPrompt ? `- 正在${slack ? "频道" : "群"}内执行首条指令…` : `- 请进${slack ? "频道" : "群"}发送第一条指令`,
       ].join("\n"));
 
       if (firstPrompt) {
@@ -703,9 +811,11 @@ export class AgentRunner {
   // -----------------------------------------------------------------------
 
   private async handleCommand(ev: ChatEvent): Promise<boolean> {
+    ev = this.commandEvent(ev);
     const text = ev.text.trim();
     const im = this.im!;
     const chatId = ev.chatId;
+    const p = this.commandPrefix;
 
     // /记住 /记忆 — per-chat memory (src/memory.ts)
     const memReply = memoryCommand(chatId, text);
@@ -733,7 +843,7 @@ export class AgentRunner {
     if (reviewCmd) {
       const sid = this.getSessionId(chatId);
       if (!sid) {
-        await im.sendToChat(chatId, "还没有可审视的上一条回复。请先发送一条指令并等待回复后再 `/review`。");
+        await im.sendToChat(chatId, `还没有可审视的上一条回复。请先发送一条指令并等待回复后再 \`${p}review\`。`);
         return true;
       }
       const prompt = buildReviewPrompt(reviewCmd.focus || undefined);
@@ -748,11 +858,17 @@ export class AgentRunner {
     }
 
     if (text === "/help" || text === "/帮助") {
+      const p = this.commandPrefix;
+      const slack = this.config.platform === "slack";
       const extra = this.config.adminMode
         ? [
             "",
-            "**管理台（私聊）:** `/新任务` `/列表` `/归档`",
-            "**工作群:** 直接对话；`项目名:指令` 路由；`/review` 审视",
+            slack
+              ? `**管理台（私聊）:** \`${p}new <项目>\` \`${p}list\` \`${p}archive\``
+              : `**管理台（私聊）:** \`/新任务\` \`/列表\` \`/归档\``,
+            slack
+              ? `**工作频道:** 直接对话；\`项目名:指令\` 路由；\`${p}review\` 审视`
+              : `**工作群:** 直接对话；\`项目名:指令\` 路由；\`/review\` 审视`,
           ]
         : [];
       await im.sendMarkdown(chatId, [
@@ -763,15 +879,19 @@ export class AgentRunner {
         "• 「后台跑这个训练，跑完或出错叫我」「停掉监控」「别盯了」",
         "• 「记住：GPU 机器只有 2 张卡」",
         "",
-        "**兜底命令：**",
-        "• `/stop`（`/cancel` `/停止`）— 立即终止当前运行",
-        "• `/reset` — 重置会话 + 清零累计 token",
-        "• `/model [id]` — 查看/切换模型（`/model default` 恢复默认）",
-        ...(this.config.platform === "feishu" ? ["• `/new [name]` — 创建新飞书群 = 全新独立会话"] : []),
-        "• `/review [焦点]` — 审视上一轮回复",
-        "• `/status` — 当前状态 + 机器资源",
-        "• `/工作区 [路径|项目名|默认]` — 查看/切换本群工作区（也可以说「把工作目录切到 …」）",
-        "• `/watch` `/记忆` — 查看监控 / 本群记忆",
+        `**兜底命令**${slack ? "（Slack 前缀用 `!`，因为 `/` 会被 Slack 拦截）" : ""}：`,
+        `• \`${p}stop\`（\`${p}cancel\` \`${p}停止\`）— 立即终止当前运行`,
+        `• \`${p}reset\` — 重置会话 + 清零累计 token`,
+        `• \`${p}model [id]\` — 查看/切换模型（\`${p}model default\` 恢复默认）`,
+        ...(this.config.platform === "feishu"
+          ? ["• `/new [name]` — 创建新飞书群 = 全新独立会话"]
+          : slack
+            ? [`• \`${p}new <项目>\` — 创建新 Slack 私有频道 = 全新独立会话`]
+            : []),
+        `• \`${p}review [焦点]\` — 审视上一轮回复`,
+        `• \`${p}status\` — 当前状态 + 机器资源`,
+        `• \`${p}工作区 [路径|项目名|默认]\` — 查看/切换本群工作区（也可以说「把工作目录切到 …」）`,
+        `• \`${p}watch\` \`${p}记忆\` — 查看监控 / 本群记忆`,
         ...extra,
       ].join("\n"));
       return true;
@@ -860,7 +980,7 @@ export class AgentRunner {
         `**本群工作区**：\`${ws.label}\` → ${ws.workspace}${saved ? "" : "（默认）"}`,
         `- ${this.describeWorkspace(ws)}`,
         "",
-        "切换：`/工作区 <绝对路径或项目名>`，或直接说「把工作目录切到 …」；`/工作区 默认` 恢复默认。",
+        `切换：\`${this.commandPrefix}工作区 <绝对路径或项目名>\`，或直接说「把工作目录切到 …」；\`${this.commandPrefix}工作区 默认\` 恢复默认。`,
         names.length ? `项目：${names.map((n) => `\`${n}\``).join(" ")}` : "（projects.json 里还没有配置项目，只能给绝对路径）",
       ].join("\n");
     }
@@ -905,7 +1025,10 @@ export class AgentRunner {
 
   private async handleWatchCommand(chatId: string, c: NonNullable<ReturnType<typeof watchCommandKind>>): Promise<string> {
     const mine = (id: number) => { const w = getWatch(id); return w && w.chatId === chatId ? w : undefined; };
-    if (c.kind === "usage") return "用法：`/watch` 列出；`/watch stop <编号…>` 停止（也可以直接说「停掉监控 #编号」）；`/watch check <编号>` 立即检查一次";
+    if (c.kind === "usage") {
+      const p = this.commandPrefix;
+      return `用法：\`${p}watch\` 列出；\`${p}watch stop <编号…>\` 停止（也可以直接说「停掉监控 #编号」）；\`${p}watch check <编号>\` 立即检查一次`;
+    }
     if (c.kind === "stop") {
       return c.ids.map((id) => {
         if (!this.cancelAndRefresh(id, chatId)) return `监控 #${id} 不存在或已结束`;
@@ -1003,7 +1126,7 @@ export class AgentRunner {
       await im.sendMarkdown(chatId, [
         "dsh headless 没有 `--model` 参数，模型由 dsh profile 的 `agent-default-model` 决定（`~/.dsh/profiles/<profile>/cordis.patch.yml`）。",
         "",
-        "改完设置后发 `/reset` 重开会话即可生效。",
+        `改完设置后发 \`${this.commandPrefix}reset\` 重开会话即可生效。`,
       ].join("\n"));
       return true;
     }
@@ -1057,23 +1180,64 @@ export class AgentRunner {
   }
 
   private async handleNewCommand(ev: ChatEvent): Promise<boolean> {
-    const custom = ev.text.trim().slice("/new".length).trim();
-    const stamp = new Date().toISOString().slice(5, 16).replace("T", " ");
-    const name = custom || `${this.config.aiCli} ${stamp}`;
+    const arg = ev.text.trim().slice("/new".length).trim();
     const im = this.im!;
+    const slack = this.config.platform === "slack";
+    const p = this.commandPrefix;
     if (!im.createSessionChat) {
-      await im.sendToChat(ev.chatId, `${PLATFORM_LABEL[im.platform]}机器人不能自己建群。要一个全新会话就发 \`/reset\`；要并行的独立会话，手动拉个新群把机器人加进去。`);
+      await im.sendToChat(
+        ev.chatId,
+        `${PLATFORM_LABEL[im.platform]}机器人不能自己建群。要一个全新会话就发 \`${p}reset\`；要并行的独立会话，手动拉个新群把机器人加进去。`,
+      );
       return true;
     }
-    await im.sendToChat(ev.chatId, `🆕 创建新群组「${name}」…`);
+
+    let name: string;
+    let ws: ChatWorkspace | undefined;
+    let firstPrompt: string | undefined;
+    if (slack) {
+      const parsed = parseProjectArg(arg);
+      if (!parsed) {
+        await im.sendToChat(ev.chatId, this.slackProjectArgError(arg));
+        return true;
+      }
+      const target = resolveWorkspaceTarget(parsed.key);
+      if (!target.ok) {
+        await im.sendToChat(ev.chatId, target.reason);
+        return true;
+      }
+      ws = target.ws;
+      firstPrompt = parsed.prompt || undefined;
+      name = this.slackChannelName(parsed.key);
+    } else {
+      const stamp = new Date().toISOString().slice(5, 16).replace("T", " ");
+      name = arg || `${this.config.aiCli} ${stamp}`;
+    }
+
+    await im.sendToChat(ev.chatId, `🆕 创建新${slack ? "频道" : "群组"}「${name}」…`);
     const { chatId, message } = await im.createSessionChat(name, ev.senderOpenId);
     await im.sendToChat(ev.chatId, message);
     if (chatId) {
+      if (ws) {
+        chatWorkspace.set(chatId, ws);
+        saveWorkspace(chatId, ws);
+      }
       await im.sendMarkdown(
         chatId,
         `🤖 这是独立的 ${this.config.aiCli} 会话「${name}」。\n` +
-          `本群消息独立运行，不与其他群共享上下文。`,
+          (ws ? `工作区: \`${ws.label}\` → ${ws.workspace}\n` : "") +
+          `本${slack ? "频道" : "群"}消息独立运行，不与其他${slack ? "频道" : "群"}共享上下文。`,
       );
+      if (firstPrompt) {
+        await this.runAiAndReply({
+          ...ev,
+          chatId,
+          chatType: "group",
+          text: firstPrompt,
+          attachments: [],
+          messageType: "text",
+        });
+      }
     }
     return true;
   }

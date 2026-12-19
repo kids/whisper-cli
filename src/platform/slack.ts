@@ -9,7 +9,8 @@
 // thread id, so a reply chain maps onto Slack threads 1:1).
 //
 // What maps cleanly: text (mrkdwn), editable messages (chat.update), threads, files
-// both ways, images, channel creation.
+// both ways, private channel creation (conversations.create + invite). `!cmd` is
+// translated to `/cmd` because Slack intercepts `/` in the composer.
 // What degrades:
 //   - no block-level markdown / tables → ../post.ts renders mrkdwn, tables become
 //     code blocks
@@ -21,6 +22,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { AgentFile, AgentImage, IncomingAttachment, SlackConfig } from "../types";
+import { sanitizeSlackChannelName } from "../channel-name";
 import { markdownToSlackMrkdwn } from "../post";
 import type { CardOpts, ChatEvent, ImClient, MessageHandler } from "./types";
 
@@ -38,6 +40,16 @@ const msgKey = (channel: string, ts: string): string => `${PREFIX}${channel}:${t
 export function parseSlackMsgKey(key: string): { channel: string; ts: string } | undefined {
   const m = /^sl_([A-Za-z0-9]+):([\d.]+)$/.exec(key || "");
   return m ? { channel: m[1], ts: m[2] } : undefined;
+}
+
+/**
+ * Slack's composer intercepts messages starting with `/` as slash commands, so
+ * whisper commands in Slack use `!` instead (`!new`, `!stop`, …). Translate the
+ * leading `!` back to `/` before the shared command handlers see the text.
+ */
+export function slackCommandText(text: string): string {
+  if (!text.startsWith("!") || text.startsWith("!!")) return text;
+  return "/" + text.slice(1);
 }
 
 /** Split on line boundaries, keeping code fences balanced (Slack counts characters) */
@@ -383,14 +395,42 @@ export class SlackClient implements ImClient {
   }
 
   async createSessionChat(name: string, ownerId: string): Promise<{ chatId: string | null; message: string }> {
+    // Slack only accepts lowercase [a-z0-9_-] and <=80 chars; also retry `name_taken`
+    // with a numeric suffix so repeated sessions for one project still work.
+    const base = sanitizeSlackChannelName(name);
     try {
-      const ch = await this.call<{ channel?: { id?: string; name?: string } }>("conversations.create", { name, is_private: true });
-      const id = ch.channel?.id;
+      let ch: { channel?: { id?: string; name?: string } } | undefined;
+      let usedName = base;
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        usedName = attempt === 1 ? base : sanitizeSlackChannelName(`${base.slice(0, 75)}-${attempt}`);
+        try {
+          ch = await this.call<{ channel?: { id?: string; name?: string } }>("conversations.create", {
+            name: usedName,
+            is_private: true,
+          });
+          break;
+        } catch (e) {
+          const code = (e as Error & { code?: string }).code;
+          if (code === "name_taken" && attempt < 5) continue;
+          throw e;
+        }
+      }
+      const id = ch?.channel?.id;
       if (!id) return { chatId: null, message: "Slack 没有返回频道 id" };
-      if (ownerId) await this.call("conversations.invite", { channel: id, users: ownerId }).catch(() => { /* bot may lack scope */ });
-      return { chatId: slChatKey(id), message: `已创建 Slack 频道 #${ch.channel?.name || name}` };
+      let inviteNote = "";
+      if (ownerId) {
+        try {
+          await this.call("conversations.invite", { channel: id, users: ownerId });
+        } catch (e) {
+          // Don't hide missing_scope / user_is_restricted: the channel exists but
+          // the caller could not be added, so surface it in the reply.
+          inviteNote = `；拉入 ${ownerId} 失败：${(e as Error).message}`;
+          console.error("[slack] conversations.invite:", (e as Error).message);
+        }
+      }
+      return { chatId: slChatKey(id), message: `已创建 Slack 频道 #${ch?.channel?.name || usedName}${inviteNote}` };
     } catch (e) {
-      return { chatId: null, message: (e as Error).message };
+      return { chatId: null, message: `创建 Slack 频道失败：${(e as Error).message}` };
     }
   }
 

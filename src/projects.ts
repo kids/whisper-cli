@@ -46,6 +46,21 @@ export function matchProjectPrefix(text: string): { key: string; project: Projec
   return key ? { key, project: projects[key], prompt: m[2].trim() } : undefined;
 }
 
+/**
+ * `project` / `project:prompt` / `project prompt` → canonical project key + rest.
+ * Used by Slack `!new <project>` (first token must be a known project key).
+ */
+export function parseProjectArg(text: string): { key: string; project: ProjectEntry; prompt: string } | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  const m = trimmed.match(/^(\S+?)(?:\s*[:：]\s*|\s+)([\s\S]*)$/);
+  const token = (m ? m[1] : trimmed).replace(/[:：]+$/, "").toLowerCase();
+  const projects = getProjects().projects;
+  const key = projects[token] ? token : Object.keys(projects).find((k) => k.toLowerCase() === token);
+  if (!key) return undefined;
+  return { key, project: projects[key], prompt: m ? m[2].trim() : "" };
+}
+
 /** Route `project:prompt` or fall back to default / provided fallback */
 export function routePrompt(
   text: string,
