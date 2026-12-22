@@ -161,8 +161,41 @@ async function createChat(): Promise<void> {
   }
 }
 
+// ---- file upload uses POST of raw bytes ------------------------------------
+async function upload(): Promise<void> {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "slack-upload-"));
+  const path = join(dir, "note.md");
+  writeFileSync(path, "# hi\n");
+  const c: any = new SlackClient({ botToken: "xoxb-test", appToken: "xapp-test", apiBase: "https://slack.test/api" });
+  const calls: any[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (url: any, init: any) => {
+    const href = String(url);
+    calls.push({ href, method: init?.method, contentType: init?.headers?.["content-type"] || init?.headers?.get?.("content-type") });
+    if (href.endsWith("/files.getUploadURLExternal")) {
+      return new Response(JSON.stringify({ ok: true, upload_url: "https://files.slack.test/upload/v1/abc", file_id: "F1" }), { status: 200 });
+    }
+    if (href.startsWith("https://files.slack.test/upload/")) {
+      return new Response("OK - 5", { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as any;
+  try {
+    await c.sendAgentFiles("sl_C9", [{ filePath: path, fileName: "note.md" }]);
+    const up = calls.find((x) => x.href.startsWith("https://files.slack.test/upload/"));
+    check("upload: POST raw bytes", up?.method === "POST", up);
+    check("upload: completes external file", calls.some((x) => x.href.endsWith("/files.completeUploadExternal")), calls.map((x) => x.href));
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+
 await events();
 await update();
 await createChat();
+await upload();
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

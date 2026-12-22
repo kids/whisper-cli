@@ -357,8 +357,16 @@ export class SlackClient implements ImClient {
     const ticket = await this.call<{ upload_url: string; file_id: string }>("files.getUploadURLExternal", {
       filename, length: data.length,
     }, { form: true });
-    const put = await fetch(ticket.upload_url, { method: "PUT", body: new Uint8Array(data), signal: AbortSignal.timeout(180_000) });
-    if (!put.ok) throw new Error(`upload ${put.status}`);
+    // Slack's upload URL expects POST of the raw bytes. PUT is redirected to
+    // slack.com and fetch follows it, so the file never actually lands.
+    const posted = await fetch(ticket.upload_url, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: new Uint8Array(data),
+      signal: AbortSignal.timeout(180_000),
+    });
+    const ack = (await posted.text()).trim();
+    if (!posted.ok || !/^OK\b/i.test(ack)) throw new Error(`upload ${posted.status} ${ack.slice(0, 80)}`);
     await this.call("files.completeUploadExternal", {
       files: JSON.stringify([{ id: ticket.file_id, title: filename }]),
       channel_id: channel,
