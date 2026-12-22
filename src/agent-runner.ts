@@ -103,18 +103,10 @@ function stripTaskProtocol(text: string): string {
 }
 import { collectSysStatus } from "./sys-status";
 import {
-  addTask,
-  archiveTask,
-  findTask,
+  bindTasks,
   formatRelativeTime,
-  getStore,
-  getTaskByChatId,
-  isAdminChat,
-  listTasks,
-  setAdminChat,
-  setAdminOpenId,
   titleFromPrompt,
-  updateTaskSession,
+  type TaskApi,
 } from "./tasks";
 
 // ---------------------------------------------------------------------------
@@ -158,9 +150,6 @@ function enqueue(chatId: string, task: () => Promise<void>): void {
 // Session store — per agent (chat_id -> thread/session_id)
 // ---------------------------------------------------------------------------
 
-const sessions = new Map<string, string>();
-const models = new Map<string, string>();
-const cumUsage = new Map<string, CumulativeUsage>();
 /** Per-chat workspace: explicit setting (src/workspace.ts, persisted) > registered task > WORKDIR */
 const chatWorkspace = new Map<string, ChatWorkspace>();
 
@@ -186,75 +175,6 @@ function sessionFitsBackend(aiCli: AgentConfig["aiCli"], sid: string): boolean {
   return true;
 }
 
-/**
- * Record sessionId in agent-runner's sessions Map (what writeStateNow persists)
- * and mirror it into the AI module Map (what the next run resumes from).
- */
-function rememberSession(
-  aiCli: AgentConfig["aiCli"],
-  chatId: string,
-  sid: string,
-  opts?: { persist?: boolean },
-): void {
-  sessions.set(chatId, sid);
-  pushSessionToAi(aiCli, chatId, sid);
-  if (opts?.persist !== false) scheduleSave();
-}
-
-function loadAgentState(statePath: string): Record<string, string> {
-  if (!existsSync(statePath)) return {};
-  try {
-    const data: AgentState = JSON.parse(readFileSync(statePath, "utf8"));
-    const loadedSessions = data?.sessions ?? {};
-    if (data?.sessions) {
-      for (const [k, v] of Object.entries(data.sessions)) sessions.set(k, v);
-    }
-    if (data?.models) {
-      for (const [k, v] of Object.entries(data.models)) models.set(k, v);
-    }
-    if (data?.tokens) {
-      for (const [k, v] of Object.entries(data.tokens)) cumUsage.set(k, v);
-    }
-    console.log(`[state] loaded ${Object.keys(loadedSessions).length} sessions, ${models.size} models, ${cumUsage.size} usage records`);
-    return loadedSessions;
-  } catch (e) {
-    console.error(`[state] failed to load ${statePath}:`, e);
-    return {};
-  }
-}
-
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
-let currentStatePath = "";
-function scheduleSave(): void {
-  if (saveTimer) return;
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    writeStateNow();
-  }, 300);
-}
-
-function writeStateNow(): void {
-  if (!currentStatePath) return;
-  const payload: AgentState = {
-    sessions: Object.fromEntries(sessions),
-    models: Object.fromEntries(models),
-    tokens: Object.fromEntries(cumUsage),
-    savedAt: new Date().toISOString(),
-  };
-  const tmp = currentStatePath + ".tmp";
-  try {
-    writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
-    renameSync(tmp, currentStatePath);
-  } catch (e) {
-    console.error(`[state] failed to write ${currentStatePath}:`, e);
-  }
-}
-
-function flushState(): void {
-  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
-  writeStateNow();
-}
-
 // ---------------------------------------------------------------------------
 // Usage footer — per-turn + cumulative
 // ---------------------------------------------------------------------------
@@ -263,6 +183,8 @@ function formatUsageFooter(
   chatId: string,
   model: string | null,
   usage: NonNullable<AiResult["usage"]>,
+  cumUsage: Map<string, CumulativeUsage>,
+  scheduleSave: () => void,
 ): string {
   const turnTotal = usage.inputTokens + usage.outputTokens + (usage.cacheReadTokens || 0) + (usage.cacheWriteTokens || 0);
   if (turnTotal === 0) return "";
@@ -323,6 +245,11 @@ export class AgentRunner {
   private workdir: string;
   private bins: AgentBins;
   private statePath: string;
+  private tasks: TaskApi;
+  private sessions = new Map<string, string>();
+  private models = new Map<string, string>();
+  private cumUsage = new Map<string, CumulativeUsage>();
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     config: AgentConfig,
@@ -337,27 +264,26 @@ export class AgentRunner {
       stateDir || workdir,
       `state_${config.index}.json`,
     );
+    this.tasks = bindTasks(config.index);
 
-    currentStatePath = this.statePath;
-    // Load into agent-runner Maps, then hydrate AI module Maps (codex threads / cursor sessions / …)
-    const loadedSessions = loadAgentState(this.statePath);
+    // Load into this runner's Maps, then hydrate AI module Maps (codex threads / cursor sessions / …)
+    const loadedSessions = this.loadAgentState();
     for (const [chatId, sid] of Object.entries(loadedSessions)) {
       if (!sessionFitsBackend(config.aiCli, sid)) {
-        sessions.delete(chatId); // left over from another backend; keep the file entry for that backend
+        this.sessions.delete(chatId); // left over from another backend; keep the file entry for that backend
         console.warn(`[state] skip foreign session chat=${chatId.slice(0, 8)} sid=${sid.slice(0, 24)}`);
         continue;
       }
       pushSessionToAi(config.aiCli, chatId, sid);
     }
-    currentStatePath = "";
 
-    if (config.adminChatId) setAdminChat(config.adminChatId);
+    if (config.adminChatId) this.tasks.setAdminChat(config.adminChatId);
 
     // Hydrate chatWorkspace from registered tasks; also backfill session if state file lacked it
-    for (const t of listTasks(true)) {
+    for (const t of this.tasks.listTasks(true)) {
       chatWorkspace.set(t.chatId, { workspace: t.workspace, label: t.projectLabel });
       if (t.cursorSessionId && sessionFitsBackend(config.aiCli, t.cursorSessionId)) {
-        rememberSession(config.aiCli, t.chatId, t.cursorSessionId, { persist: false });
+        this.rememberSession(t.chatId, t.cursorSessionId, { persist: false });
       }
     }
     // Explicit per-chat settings (/工作区, 「把工作目录切到 …」, `项目名:指令`) win over task defaults
@@ -399,7 +325,7 @@ export class AgentRunner {
       startWatches();
 
       if (this.config.adminMode) {
-        const adminChat = this.config.adminChatId || getStore().adminChatId;
+        const adminChat = this.config.adminChatId || this.tasks.getStore().adminChatId;
         if (adminChat) {
           const p = this.commandPrefix;
           const slack = this.config.platform === "slack";
@@ -416,15 +342,73 @@ export class AgentRunner {
       }
     }
 
-    currentStatePath = this.statePath;
     for (const sig of ["SIGINT", "SIGTERM"] as const) {
       process.on(sig, () => {
-        if (this.statePath === currentStatePath) {
-          flushState();
-          flushRecent();
-        }
+        this.flushState();
+        flushRecent();
       });
     }
+  }
+
+  /**
+   * Record sessionId in this runner's sessions Map (what writeStateNow persists)
+   * and mirror it into the AI module Map (what the next run resumes from).
+   */
+  private rememberSession(chatId: string, sid: string, opts?: { persist?: boolean }): void {
+    this.sessions.set(chatId, sid);
+    pushSessionToAi(this.config.aiCli, chatId, sid);
+    if (opts?.persist !== false) this.scheduleSave();
+  }
+
+  private loadAgentState(): Record<string, string> {
+    if (!existsSync(this.statePath)) return {};
+    try {
+      const data: AgentState = JSON.parse(readFileSync(this.statePath, "utf8"));
+      const loadedSessions = data?.sessions ?? {};
+      if (data?.sessions) {
+        for (const [k, v] of Object.entries(data.sessions)) this.sessions.set(k, v);
+      }
+      if (data?.models) {
+        for (const [k, v] of Object.entries(data.models)) this.models.set(k, v);
+      }
+      if (data?.tokens) {
+        for (const [k, v] of Object.entries(data.tokens)) this.cumUsage.set(k, v);
+      }
+      console.log(`[state] ${this.statePath.split("/").pop()} loaded ${Object.keys(loadedSessions).length} sessions, ${this.models.size} models, ${this.cumUsage.size} usage records`);
+      return loadedSessions;
+    } catch (e) {
+      console.error(`[state] failed to load ${this.statePath}:`, e);
+      return {};
+    }
+  }
+
+  private scheduleSave(): void {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.writeStateNow();
+    }, 300);
+  }
+
+  private writeStateNow(): void {
+    const payload: AgentState = {
+      sessions: Object.fromEntries(this.sessions),
+      models: Object.fromEntries(this.models),
+      tokens: Object.fromEntries(this.cumUsage),
+      savedAt: new Date().toISOString(),
+    };
+    const tmp = this.statePath + ".tmp";
+    try {
+      writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+      renameSync(tmp, this.statePath);
+    } catch (e) {
+      console.error(`[state] failed to write ${this.statePath}:`, e);
+    }
+  }
+
+  private flushState(): void {
+    if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
+    this.writeStateNow();
   }
 
   // -----------------------------------------------------------------------
@@ -498,13 +482,13 @@ export class AgentRunner {
 
     // Admin console mode: p2p = management only
     if (this.config.adminMode) {
-      const isP2p = ev.chatType === "p2p" || isAdminChat(ev.chatId, this.config.adminChatId);
+      const isP2p = ev.chatType === "p2p" || this.tasks.isAdminChat(ev.chatId, this.config.adminChatId);
       if (isP2p) {
         await this.handleAdminMessage(ev);
         return;
       }
       // Group must be a registered task
-      const task = getTaskByChatId(ev.chatId);
+      const task = this.tasks.getTaskByChatId(ev.chatId);
       if (!task) {
         const p = this.commandPrefix;
         await this.im?.sendToChat(
@@ -541,8 +525,8 @@ export class AgentRunner {
     ev = this.commandEvent(ev);
     const im = this.im!;
     const trimmed = ev.text.trim();
-    setAdminChat(ev.chatId);
-    if (ev.senderOpenId) setAdminOpenId(ev.senderOpenId);
+    this.tasks.setAdminChat(ev.chatId);
+    if (ev.senderOpenId) this.tasks.setAdminOpenId(ev.senderOpenId);
 
     if (!trimmed) return;
 
@@ -625,7 +609,7 @@ export class AgentRunner {
     }
 
     if (/^\/(列表|list|任务)\s*$/i.test(trimmed)) {
-      const tasks = listTasks(true);
+      const tasks = this.tasks.listTasks(true);
       if (tasks.length === 0) {
         await im.sendToChat(
           ev.chatId,
@@ -647,8 +631,8 @@ export class AgentRunner {
     const archiveCmd = trimmed.match(/^\/(归档|archive)\s+(.+)/i);
     if (archiveCmd) {
       const arg = archiveCmd[2].trim();
-      const tasks = listTasks(true);
-      let task = findTask(arg);
+      const tasks = this.tasks.listTasks(true);
+      let task = this.tasks.findTask(arg);
       const num = Number.parseInt(arg, 10);
       if (!task && !Number.isNaN(num) && num >= 1 && num <= tasks.length) {
         task = tasks[num - 1];
@@ -657,7 +641,7 @@ export class AgentRunner {
         await im.sendToChat(ev.chatId, `未找到任务「${arg}」。发送 \`${slack ? `${p}list` : "/列表"}\` 查看。`);
         return;
       }
-      archiveTask(task.chatId);
+      this.tasks.archiveTask(task.chatId);
       await im.sendToChat(
         task.chatId,
         slack ? "📦 此任务已由管理台归档，频道内消息不再触发 AI。" : "📦 此任务已由管理台归档，群内消息不再触发 AI。",
@@ -670,14 +654,14 @@ export class AgentRunner {
     }
 
     if (/^\/(status|状态)\s*$/i.test(trimmed)) {
-      const tasks = listTasks(true);
+      const tasks = this.tasks.listTasks(true);
       const projects = getProjects();
       await im.sendMarkdown(ev.chatId, [
         `**${this.config.name}**`,
         `AI CLI: \`${this.config.aiCli}\``,
         `默认项目: ${projects.default_project || "(无)"}`,
         `活跃任务: ${tasks.length} 个`,
-        `管理私聊: \`${getStore().adminChatId || ev.chatId}\``,
+        `管理私聊: \`${this.tasks.getStore().adminChatId || ev.chatId}\``,
       ].join("\n"));
       return;
     }
@@ -729,7 +713,7 @@ export class AgentRunner {
 
     try {
       await im.sendToChat(ev.chatId, `${slack ? "正在创建频道" : "正在创建群"}「${groupName}」…`);
-      const openId = ev.senderOpenId || getStore().adminOpenId;
+      const openId = ev.senderOpenId || this.tasks.getStore().adminOpenId;
       if (!openId) {
         await im.sendToChat(ev.chatId, slack ? "未知 Slack 用户 id，请先在私聊发一条消息。" : "未知用户 open_id，请先在私聊发一条消息。");
         return;
@@ -741,7 +725,7 @@ export class AgentRunner {
         return;
       }
 
-      addTask({
+      this.tasks.addTask({
         chatId,
         title,
         workspace: routed.workspace,
@@ -945,10 +929,10 @@ export class AgentRunner {
     else chatWorkspace.delete(chatId);
     saveWorkspace(chatId, next);
     const now = this.workspaceOf(chatId);
-    const task = getTaskByChatId(chatId);
-    if (task) { task.workspace = now.workspace; task.projectLabel = now.label; }
+    const task = this.tasks.getTaskByChatId(chatId);
+    if (task) { task.workspace = now.workspace; task.projectLabel = now.label; this.tasks.save(); }
     const changed = before !== now.workspace;
-    if (changed) { this.clearAiKey(chatId); scheduleSave(); }
+    if (changed) { this.clearAiKey(chatId); this.scheduleSave(); }
     const stale = listMemory(chatId).filter((i) => isWorkspaceMemory(i.text)).map((i) => i.id);
     const forgot = stale.length ? forgetMemory(chatId, stale) : [];
     return { changed, forgot };
@@ -1154,9 +1138,9 @@ export class AgentRunner {
     }
 
     if (arg === "default" || arg === "reset") {
-      models.delete(chatId);
+      this.models.delete(chatId);
       this.clearSession(chatId);
-      scheduleSave();
+      this.scheduleSave();
       await im.sendToChat(chatId, "✅ 已恢复默认模型，会话已重置。");
       return true;
     }
@@ -1167,9 +1151,9 @@ export class AgentRunner {
     // is not in the list.
     const unlisted = aiCli === "codebuddy" && !this.listKnownModels().includes(arg);
 
-    models.set(chatId, arg);
+    this.models.set(chatId, arg);
     this.clearSession(chatId);
-    scheduleSave();
+    this.scheduleSave();
     await im.sendToChat(
       chatId,
       unlisted
@@ -1450,8 +1434,8 @@ export class AgentRunner {
 
     // Persist session: agent-runner Map (state file) + AI module Map + task store
     if (result.sessionId) {
-      rememberSession(this.config.aiCli, chatId, result.sessionId);
-      updateTaskSession(chatId, result.sessionId, titleFromPrompt(ev.text || promptText));
+      this.rememberSession(chatId, result.sessionId);
+      this.tasks.updateTaskSession(chatId, result.sessionId, titleFromPrompt(ev.text || promptText));
     }
 
     const usage = result.usage && result.usage.totalTokens > 0 ? result.usage : undefined;
@@ -1477,7 +1461,7 @@ export class AgentRunner {
     else if (!mainText && extras.length && (nOut || sendOps.ops.length)) body += `\n\n${extras.join("\n")}`;
     if (usage) {
       const displayModel = result.model || this.getDefaultModelName() || null;
-      body += formatUsageFooter(chatId, displayModel, usage);
+      body += formatUsageFooter(chatId, displayModel, usage, this.cumUsage, () => this.scheduleSave());
     }
 
     // Feishu cards reject some markdown (e.g. too many tables → ErrCode 11310) and truncate
@@ -1533,7 +1517,7 @@ export class AgentRunner {
     // Per-chat override → this CLI's pinned default → let the CLI decide.
     // Without the middle step CodeBuddy silently falls back to its own (old) default
     // even though /model already reports the pinned one.
-    const model = models.get(chatId) || this.getDefaultModelName();
+    const model = this.models.get(chatId) || this.getDefaultModelName();
     const addDirs = this.resolveAddDirs(workspace, label);
 
     // Group announcement (= this chat's rules) + per-chat memory, every turn.
@@ -1672,7 +1656,7 @@ export class AgentRunner {
   // -----------------------------------------------------------------------
 
   private getEffectiveModel(chatId: string): string {
-    const override = models.get(chatId);
+    const override = this.models.get(chatId);
     if (override) return override;
     if (this.config.aiCli === "dsh") return "dsh 配置默认";
     return this.getDefaultModelName() || "default";
@@ -1708,8 +1692,8 @@ export class AgentRunner {
 
   private clearSession(chatId: string): void {
     this.clearAiKey(chatId);
-    cumUsage.delete(chatId);
-    scheduleSave();
+    this.cumUsage.delete(chatId);
+    this.scheduleSave();
   }
 
   /** Drop a session in both the AI adapter and the persisted state Map */
@@ -1722,19 +1706,19 @@ export class AgentRunner {
     if (aiCli === "gemini") clearGeminiSession(key);
     if (aiCli === "pi") clearPiSession(key);
     if (aiCli === "dsh") clearDshSession(key);
-    sessions.delete(key);
+    this.sessions.delete(key);
   }
 
   /** Prefer AI module Map (source of truth at runtime), fall back to persisted Map */
   private getSessionId(chatId: string): string | undefined {
-    if (this.config.aiCli === "cursor") return getCursorSession(chatId) || sessions.get(chatId);
-    if (this.config.aiCli === "codebuddy") return getCodebuddySession(chatId) || sessions.get(chatId);
-    if (this.config.aiCli === "codex") return getCodexSession(chatId) || sessions.get(chatId);
-    if (this.config.aiCli === "claude") return getClaudeSession(chatId) || sessions.get(chatId);
-    if (this.config.aiCli === "gemini") return getGeminiSession(chatId) || sessions.get(chatId);
-    if (this.config.aiCli === "pi") return getPiSession(chatId) || sessions.get(chatId);
-    if (this.config.aiCli === "dsh") return getDshSession(chatId) || sessions.get(chatId);
-    return sessions.get(chatId);
+    if (this.config.aiCli === "cursor") return getCursorSession(chatId) || this.sessions.get(chatId);
+    if (this.config.aiCli === "codebuddy") return getCodebuddySession(chatId) || this.sessions.get(chatId);
+    if (this.config.aiCli === "codex") return getCodexSession(chatId) || this.sessions.get(chatId);
+    if (this.config.aiCli === "claude") return getClaudeSession(chatId) || this.sessions.get(chatId);
+    if (this.config.aiCli === "gemini") return getGeminiSession(chatId) || this.sessions.get(chatId);
+    if (this.config.aiCli === "pi") return getPiSession(chatId) || this.sessions.get(chatId);
+    if (this.config.aiCli === "dsh") return getDshSession(chatId) || this.sessions.get(chatId);
+    return this.sessions.get(chatId);
   }
 
   private get label(): string {
