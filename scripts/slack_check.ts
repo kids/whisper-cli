@@ -1,11 +1,10 @@
 // Offline checks for src/platform/slack.ts — no network, no Slack app needed:
-// wire text → plain text, markdown → mrkdwn, chunking, id parsing, event mapping
+// wire text → plain text, markdown block payload, chunking, id parsing, event mapping
 // (mentions, threads, attachments, dedupe, bot echo), and chat.update wiring.
 //   npx tsx scripts/slack_check.ts
-import { SlackClient, chunkSlackText, parseSlackMsgKey, slChatKey, slackCommandText, slackToPlain } from "../src/platform/slack";
+import { SlackClient, chunkSlackText, parseSlackMsgKey, slChatKey, slackCommandText, slackMarkdownPayload, slackToPlain } from "../src/platform/slack";
 import { buildSessionChannelName, harnessShortName, sanitizeSlackChannelName } from "../src/channel-name";
 import { parseProjectArg } from "../src/projects";
-import { markdownToSlackMrkdwn } from "../src/post";
 import { PLATFORM_LABEL, isChatKey } from "../src/platform/types";
 
 let passed = 0, failed = 0;
@@ -23,14 +22,11 @@ eq("plain: link → markdown", slackToPlain("见 <https://x.dev|文档>"), "见 
 eq("plain: bare link", slackToPlain("<https://x.dev/a?b=1>"), "https://x.dev/a?b=1");
 eq("plain: @channel", slackToPlain("<!channel> 注意"), "@channel 注意");
 
-// ---- markdown → mrkdwn ------------------------------------------------------
-eq("md: bold", markdownToSlackMrkdwn("**重要**"), "*重要*");
-eq("md: heading", markdownToSlackMrkdwn("## 结论"), "*结论*");
-eq("md: link", markdownToSlackMrkdwn("[文档](https://x.dev)"), "<https://x.dev|文档>");
-eq("md: inline code untouched", markdownToSlackMrkdwn("`**x**`"), "`**x**`");
+// ---- markdown block payload -------------------------------------------------
 {
-  const table = markdownToSlackMrkdwn("前\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n后");
-  check("md: table → code block", table.includes("```") && table.includes("| a | b |") && table.includes("| 1 | 2 |"), table);
+  const payload = slackMarkdownPayload("**重要**\n\n| a | b |\n|---|---|\n| 1 | 2 |");
+  check("md: fallback keeps source", payload.text.includes("**重要**") && payload.text.includes("| a | b |"), payload);
+  eq("md: one markdown block", payload.blocks, [{ type: "markdown", text: payload.text }]);
 }
 
 // ---- chunking ---------------------------------------------------------------
@@ -116,12 +112,16 @@ async function update(): Promise<void> {
   try {
     const ok = await c.updateCardMessage("sl_C9:1700000000.000100", "**hi**");
     check("update: ok", ok === true);
-    check("update: chat.update with channel + ts + mrkdwn",
+    check("update: chat.update with markdown block",
       calls[0]?.url === "https://slack.test/api/chat.update"
       && calls[0]?.body.channel === "C9"
       && calls[0]?.body.ts === "1700000000.000100"
-      && calls[0]?.body.text === "*hi*", calls[0]);
+      && calls[0]?.body.text === "**hi**"
+      && calls[0]?.body.blocks?.[0]?.type === "markdown"
+      && calls[0]?.body.blocks?.[0]?.text === "**hi**"
+      && calls[0]?.body.mrkdwn === undefined, calls[0]);
     check("update: bad id → false", (await c.updateCardMessage("nonsense", "x")) === false);
+    check("finalize: oversized → false", (await c.finalizeCard("sl_C9:1700000000.000100", "x".repeat(12_001))) === false);
   } finally {
     globalThis.fetch = real;
   }

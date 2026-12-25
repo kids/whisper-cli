@@ -8,12 +8,10 @@
 // Ids: chat key "sl_<channel>"; message ids "sl_<channel>:<ts>" (ts doubles as the
 // thread id, so a reply chain maps onto Slack threads 1:1).
 //
-// What maps cleanly: text (mrkdwn), editable messages (chat.update), threads, files
+// What maps cleanly: markdown blocks, editable messages (chat.update), threads, files
 // both ways, private channel creation (conversations.create + invite). `!cmd` is
 // translated to `/cmd` because Slack intercepts `/` in the composer.
 // What degrades:
-//   - no block-level markdown / tables → ../post.ts renders mrkdwn, tables become
-//     code blocks
 //   - no group announcement → one pinned "[whisper-rules]" message, updated in place,
 //     which also carries the revision used for optimistic concurrency
 //   - no quote-reply: replyTo is ignored; threads are the only nesting
@@ -23,11 +21,10 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { AgentFile, AgentImage, IncomingAttachment, SlackConfig } from "../types";
 import { sanitizeSlackChannelName } from "../channel-name";
-import { markdownToSlackMrkdwn } from "../post";
 import type { CardOpts, ChatEvent, ImClient, MessageHandler } from "./types";
 
 const PREFIX = "sl_";
-const MAX_TEXT = 3_900;                // API limit 4000 characters
+const MAX_MD = 12_000;                 // Slack markdown block limit
 const MAX_DOWNLOAD = 100 * 1024 * 1024;
 const RULES_MARK = "[whisper-rules]";
 const RULES_TTL_MS = 60_000;
@@ -53,7 +50,7 @@ export function slackCommandText(text: string): string {
 }
 
 /** Split on line boundaries, keeping code fences balanced (Slack counts characters) */
-export function chunkSlackText(text: string, max = MAX_TEXT): string[] {
+export function chunkSlackText(text: string, max = MAX_MD): string[] {
   if (text.length <= max) return [text];
   const out: string[] = [];
   let cur = "";
@@ -68,8 +65,7 @@ export function chunkSlackText(text: string, max = MAX_TEXT): string[] {
 
 /**
  * Slack wire text → plain text for the agent: entities, mentions, channel refs and
- * links. Links become markdown so the whole pipeline keeps one format (and going back
- * out is markdownToSlackMrkdwn's job).
+ * links. Links become markdown so the whole pipeline keeps one format.
  */
 export function slackToPlain(text: string): string {
   return (text || "")
@@ -88,6 +84,12 @@ export function slackToPlain(text: string): string {
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Standard Markdown in a Block Kit markdown block; `text` is the notification fallback. */
+export function slackMarkdownPayload(md: string): { text: string; blocks: { type: "markdown"; text: string }[] } {
+  const text = (md || "").trim() || "(空)";
+  return { text, blocks: [{ type: "markdown", text }] };
+}
 
 interface RulesHit { ts: string; rev: number; text: string }
 
@@ -252,12 +254,12 @@ export class SlackClient implements ImClient {
   // -----------------------------------------------------------------------
 
   private async postText(channel: string, text: string, threadTs?: string, opts: { placeholder?: boolean } = {}): Promise<string | undefined> {
-    const md = markdownToSlackMrkdwn(text);
+    const md = (text || "").trim();
     if (!md || opts.placeholder) return undefined;
     let first: string | undefined;
     for (const piece of chunkSlackText(md)) {
       const r = await this.call<{ ts: string }>("chat.postMessage", {
-        channel, text: piece, mrkdwn: true, unfurl_links: false, unfurl_media: false,
+        channel, ...slackMarkdownPayload(piece), unfurl_links: false, unfurl_media: false,
         ...(threadTs ? { thread_ts: threadTs } : {}),
       });
       if (!first) first = r.ts;
@@ -274,7 +276,7 @@ export class SlackClient implements ImClient {
   }
 
   async sendPostMarkdown(chatId: string, text: string, title?: string): Promise<void> {
-    await this.postText(rawChat(chatId), title ? `*${title}*\n\n${text}` : text);
+    await this.postText(rawChat(chatId), title ? `**${title}**\n\n${text}` : text);
   }
 
   async sendCardAndGetId(chatId: string, text: string, opts?: CardOpts): Promise<string | undefined> {
@@ -297,7 +299,7 @@ export class SlackClient implements ImClient {
     if (!p) return false;
     try {
       await this.throttle(p.channel);
-      await this.call("chat.update", { channel: p.channel, ts: p.ts, text: clip(markdownToSlackMrkdwn(text), MAX_TEXT), mrkdwn: true });
+      await this.call("chat.update", { channel: p.channel, ts: p.ts, ...slackMarkdownPayload(clip(text, MAX_MD)) });
       return true;
     } catch (e) {
       const code = (e as Error & { code?: string }).code;
@@ -306,8 +308,9 @@ export class SlackClient implements ImClient {
     }
   }
 
-  /** Slack messages stay editable; the last update is just another chat.update */
+  /** Slack messages stay editable; oversized replies fall back to a new posted message. */
   finalizeCard(id: string, text: string): Promise<boolean> {
+    if ((text || "").trim().length > MAX_MD) return Promise.resolve(false);
     return this.updateCardMessage(id, text);
   }
 
@@ -489,9 +492,9 @@ export class SlackClient implements ImClient {
     const newRev = rev + 1;
     const text = `${RULES_MARK} rev=${newRev}\n${next}`;
     if (hit) {
-      await this.call("chat.update", { channel, ts: hit.ts, text, mrkdwn: true });
+      await this.call("chat.update", { channel, ts: hit.ts, ...slackMarkdownPayload(text) });
     } else {
-      const r = await this.call<{ ts: string }>("chat.postMessage", { channel, text, mrkdwn: true, unfurl_links: false });
+      const r = await this.call<{ ts: string }>("chat.postMessage", { channel, ...slackMarkdownPayload(text), unfurl_links: false });
       await this.call("pins.add", { channel, timestamp: r.ts }, { form: true }).catch(() => { /* pins:write missing → degraded to "no announcement" */ });
     }
     this.rules.delete(channel);
